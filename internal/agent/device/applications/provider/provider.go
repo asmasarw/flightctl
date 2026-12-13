@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"os/user"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -21,12 +20,13 @@ import (
 	"github.com/flightctl/flightctl/internal/agent/device/dependency"
 	"github.com/flightctl/flightctl/internal/agent/device/errors"
 	"github.com/flightctl/flightctl/internal/agent/device/fileio"
+	"github.com/flightctl/flightctl/internal/agent/device/registryconfig"
 	"github.com/flightctl/flightctl/internal/api/common"
 	"github.com/flightctl/flightctl/internal/chartutil"
-	"github.com/flightctl/flightctl/internal/consts"
 	"github.com/flightctl/flightctl/internal/quadlet"
 	"github.com/flightctl/flightctl/internal/util/validation"
 	"github.com/flightctl/flightctl/pkg/log"
+	"github.com/flightctl/flightctl/pkg/userutil"
 	"github.com/samber/lo"
 )
 
@@ -106,30 +106,24 @@ type ApplicationSpec struct {
 	RestartGeneration int
 }
 
-func pullAuthPathForUser(username v1beta1.Username) string {
-	u, err := user.Lookup(username.WithDefault(v1beta1.RootUsername).String())
-	// If we have an error it is because the user doesn't exist or the homedir isn't set, in which
-	// case there is no pull auth file that could be present so just ignore it.
-	if err == nil && len(u.HomeDir) > 0 {
-		return filepath.Join(u.HomeDir, consts.ContainersAuthRelativePath)
-	}
-	return ""
-}
-
 // containerPullOptions returns a lazy function for resolving container pull options.
 // Resolver may be nil when extracting metadata from already-pulled images (e.g., image pruning).
 func containerPullOptions(resolver dependency.PullConfigResolver, username v1beta1.Username) dependency.ClientOptsFn {
 	if resolver == nil {
 		return nil
 	}
-	authPath := pullAuthPathForUser(username)
-	if len(authPath) > 0 {
-		return resolver.Options(dependency.PullConfigSpec{
-			Paths:    []string{authPath},
-			OptionFn: client.WithPullSecret,
-		})
+	account, err := userutil.LookupExecutionUser(username)
+	if err != nil || account.HomeDir == "" {
+		// An unresolved home leaves authentication to the container client's
+		// default lookup while staged transport still applies.
+		return resolver.Options(dependency.PullConfigSpec{UseDeliveredRegistryConfig: true})
 	}
-	return resolver.Options()
+	return resolver.Options(dependency.PullConfigSpec{
+		Paths:                      registryconfig.ContainerAuthPaths(account.HomeDir),
+		OptionFn:                   client.WithPullSecret,
+		UseDeliveredRegistryConfig: true,
+		User:                       username,
+	})
 }
 
 // CollectOpt is a functional option for CollectOCITargets.

@@ -50,6 +50,7 @@ type manager struct {
 	watcher          Watcher
 	cache            *cache
 	queue            PriorityQueue
+	admissionStore   *filePolicyAdmissionStore
 	policyManager    policy.Manager
 	auditLogger      audit.Logger
 
@@ -75,6 +76,7 @@ func NewManager(
 	log *log.PrefixLogger,
 ) *manager {
 	cache := newCache(log)
+	admissionStore := newFilePolicyAdmissionStore(deviceReadWriter, dataDir, log)
 	queue := newQueueManager(
 		defaultSpecQueueMaxSize,
 		defaultSpecRequeueMaxRetries,
@@ -82,6 +84,7 @@ func NewManager(
 		policyManager,
 		cache,
 		log,
+		admissionStore,
 	)
 
 	m := &manager{
@@ -97,6 +100,7 @@ func NewManager(
 		auditLogger:      auditLogger,
 		queue:            queue,
 		log:              log,
+		admissionStore:   admissionStore,
 	}
 
 	lastKnownVersion := "0"
@@ -112,6 +116,11 @@ func NewManager(
 }
 
 func (s *manager) Initialize(ctx context.Context) error {
+	if s.admissionStore != nil {
+		if err := s.admissionStore.Clear(); err != nil {
+			return err
+		}
+	}
 	// Create all files during bootstrap - all use bootstrap reason
 	if err := s.write(ctx, Current, newVersionedDevice("0"), audit.ReasonBootstrap); err != nil {
 		return err
@@ -128,7 +137,7 @@ func (s *manager) Initialize(ctx context.Context) error {
 	return nil
 }
 
-func (s *manager) Ensure() error {
+func (s *manager) Ensure(ctx context.Context) error {
 	// Check and recreate missing spec files.
 	// Distinguishes between first startup (bootstrap) and recovery from corruption.
 
@@ -150,6 +159,11 @@ func (s *manager) Ensure() error {
 	// If any file is missing, reset ALL files to version "0".
 	// This ensures the agent never tries to reason about partial state.
 	if anyMissing {
+		if s.admissionStore != nil {
+			if err := s.admissionStore.Clear(); err != nil {
+				return err
+			}
+		}
 		if !allMissing {
 			s.log.Warnf("Spec file missing, resetting all specs to empty...")
 		}
@@ -166,7 +180,7 @@ func (s *manager) Ensure() error {
 				}
 			}
 
-			if err := s.write(context.TODO(), specType, newVersionedDevice("0"), reason); err != nil {
+			if err := s.write(ctx, specType, newVersionedDevice("0"), reason); err != nil {
 				return err
 			}
 		}
@@ -195,9 +209,19 @@ func (s *manager) Ensure() error {
 	s.cache.update(Desired, desired)
 	s.cache.update(Rollback, rollback)
 
+	// Rehydrate the policy manager before queueing the persisted desired spec.
+	// Otherwise a newly created policy manager treats both policies as unset and
+	// can admit a policy-blocked update during the first reconciliation after a
+	// restart.
+	if desired.Spec != nil && s.policyManager != nil {
+		if err := s.policyManager.Sync(ctx, desired.Spec); err != nil {
+			s.log.Errorf("Failed to sync persisted device version %s policy manager: %v", desired.Version(), err)
+		}
+	}
+
 	// add the desired spec to the queue this ensures that the device will
 	// reconcile the desired spec on startup.
-	s.queue.Add(context.TODO(), desired)
+	s.queue.Add(ctx, desired)
 
 	return nil
 }
@@ -611,6 +635,11 @@ func (s *manager) getDeviceFromQueue(ctx context.Context) (*v1beta1.Device, bool
 		if err := s.write(ctx, Desired, desired, audit.ReasonSync); err != nil {
 			return nil, false, err
 		}
+		if s.admissionStore != nil {
+			if err := s.admissionStore.Prune(desired.Version(), desired.SpecHash()); err != nil {
+				s.log.Warnf("Failed to prune superseded policy admission state for version %s: %v", desired.Version(), err)
+			}
+		}
 	}
 
 	return desired, false, nil
@@ -678,6 +707,12 @@ func (s *manager) Watch() Watcher {
 	return s.publisher.Watch()
 }
 
+// WatchConsoles returns a watcher for console-only updates that do not change
+// the admitted device spec.
+func (s *manager) WatchConsoles() Watcher {
+	return s.publisher.WatchConsoles()
+}
+
 // Publisher returns the spec publisher that polls the management server
 // for spec updates. This is exposed separately to make the spec fetching goroutine
 // explicit and isolated from other spec manager operations.
@@ -705,7 +740,7 @@ func (s *manager) write(ctx context.Context, specType Type, device *v1beta1.Devi
 		}
 	}
 
-	err = writeDeviceToFile(s.deviceReadWriter, device, filePath, specType == Rollback)
+	err = writeDeviceToFile(s.deviceReadWriter, device, filePath)
 	if err != nil {
 		return fmt.Errorf("writing %s: %w", specType, err)
 	}
@@ -797,17 +832,12 @@ func readDeviceFromFile(
 	return &current, nil
 }
 
-func writeDeviceToFile(writer fileio.Writer, device *v1beta1.Device, filePath string, durable bool) error {
+func writeDeviceToFile(writer fileio.Writer, device *v1beta1.Device, filePath string) error {
 	deviceBytes, err := json.Marshal(device)
 	if err != nil {
 		return err
 	}
-	if durable {
-		err = writer.WriteFileDurable(filePath, deviceBytes, fileio.DefaultDirectoryPermissions, fileio.DefaultFilePermissions)
-	} else {
-		err = writer.WriteFile(filePath, deviceBytes, fileio.DefaultFilePermissions)
-	}
-	if err != nil {
+	if err := writer.WriteFileDurable(filePath, deviceBytes, fileio.DefaultDirectoryPermissions, fileio.DefaultFilePermissions); err != nil {
 		return fmt.Errorf("%w: writing to %q: %w", errors.ErrWritingRenderedSpec, filePath, err)
 	}
 	return nil

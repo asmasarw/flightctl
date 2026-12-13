@@ -37,7 +37,24 @@ func NewController(
 	}
 }
 
-func (c *Controller) Sync(ctx context.Context, current, desired *v1beta1.DeviceSpec) error {
+type syncOptions struct {
+	handlerOutputs []string
+	onlyFile       string
+}
+
+type SyncOption func(*syncOptions)
+
+// WithHandlerOutputPaths keeps successfully reconciled handler outputs during obsolete-file cleanup.
+func WithHandlerOutputPaths(paths []string) SyncOption {
+	return func(opts *syncOptions) { opts.handlerOutputs = paths }
+}
+
+// WithOnlyFile restricts ordinary config reconciliation to one destination.
+func WithOnlyFile(path string) SyncOption {
+	return func(opts *syncOptions) { opts.onlyFile = path }
+}
+
+func (c *Controller) Sync(ctx context.Context, current, desired *v1beta1.DeviceSpec, opts ...SyncOption) error {
 	c.log.Debug("Syncing device configuration")
 	defer c.log.Debug("Finished syncing device configuration")
 
@@ -54,7 +71,29 @@ func (c *Controller) Sync(ctx context.Context, current, desired *v1beta1.DeviceS
 		return fmt.Errorf("%w: %w", deviceerrors.ErrConvertCurrentConfigToFiles, err)
 	}
 
-	return c.ensureConfigFiles(currentFiles, desiredFiles)
+	var options syncOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+	if options.onlyFile != "" {
+		currentFiles = filesAtPath(currentFiles, options.onlyFile)
+		desiredFiles = filesAtPath(desiredFiles, options.onlyFile)
+		if len(currentFiles) == 0 && len(desiredFiles) == 0 {
+			return nil
+		}
+	}
+	return c.ensureConfigFiles(currentFiles, desiredFiles, options.handlerOutputs)
+}
+
+func filesAtPath(files []v1beta1.FileSpec, path string) []v1beta1.FileSpec {
+	var matching []v1beta1.FileSpec
+	for _, file := range files {
+		if filepath.Clean(file.Path) == path {
+			file.Path = path
+			matching = append(matching, file)
+		}
+	}
+	return matching
 }
 
 // reservedRoots returns the directories that hold agent-managed state beneath
@@ -89,18 +128,20 @@ func isReservedPath(root, p string) bool {
 	return filepath.IsAbs(clean) && (clean == root || strings.HasPrefix(clean, root+"/"))
 }
 
-func computeRemoval(currentFileList, desiredFileList []v1beta1.FileSpec) []string {
-	desiredFiles := getFilePaths(desiredFileList)
+func computeRemoval(currentFileList, desiredFileList []v1beta1.FileSpec, handlerOutputs ...string) []string {
 	result := []string{}
-	desiredMap := make(map[string]bool)
-
-	for _, file := range desiredFiles {
-		desiredMap[file] = true
+	desiredMap := make(map[string]bool, len(desiredFileList))
+	for _, file := range desiredFileList {
+		desiredMap[file.Path] = true
+	}
+	outputs := make(map[string]bool, len(handlerOutputs))
+	for _, path := range handlerOutputs {
+		outputs[filepath.Clean(path)] = true
 	}
 
 	currentFiles := getFilePaths(currentFileList)
 	for _, file := range currentFiles {
-		if !desiredMap[file] && len(file) > 0 {
+		if len(file) > 0 && !desiredMap[file] && !outputs[filepath.Clean(file)] {
 			result = append(result, file)
 		}
 	}
@@ -108,14 +149,14 @@ func computeRemoval(currentFileList, desiredFileList []v1beta1.FileSpec) []strin
 	return result
 }
 
-func (c *Controller) ensureConfigFiles(currentFiles, desiredFiles []v1beta1.FileSpec) error {
+func (c *Controller) ensureConfigFiles(currentFiles, desiredFiles []v1beta1.FileSpec, handlerOutputs []string) error {
 	// owned is the set of directories the agent created for managed files. It
 	// gates empty-directory cleanup so the agent only removes directories it
 	// created, and is persisted across reconciles (and reboots).
 	owned := c.loadManagedDirectories()
 	dirty := false
 
-	removed, err := c.removeObsoleteFiles(currentFiles, desiredFiles, owned)
+	removed, err := c.removeObsoleteFiles(currentFiles, desiredFiles, owned, handlerOutputs)
 	if err != nil {
 		return fmt.Errorf("%w: %w", deviceerrors.ErrFailedToRemoveObsoleteFiles, err)
 	}
@@ -148,10 +189,10 @@ func (c *Controller) ensureConfigFiles(currentFiles, desiredFiles []v1beta1.File
 // removeObsoleteFiles removes files that are present in the currentFiles but not
 // in the desiredFiles, then prunes any now-empty directories the agent created.
 // It reports whether the owned-directory set changed.
-func (c *Controller) removeObsoleteFiles(currentFiles, desiredFiles []v1beta1.FileSpec, owned map[string]bool) (bool, error) {
+func (c *Controller) removeObsoleteFiles(currentFiles, desiredFiles []v1beta1.FileSpec, owned map[string]bool, handlerOutputs []string) (bool, error) {
 	reservedRoots := c.reservedRoots()
 	removeFiles := make([]string, 0)
-	for _, file := range computeRemoval(currentFiles, desiredFiles) {
+	for _, file := range computeRemoval(currentFiles, desiredFiles, handlerOutputs...) {
 		reserved := false
 		for _, root := range reservedRoots {
 			if isReservedPath(root, file) {

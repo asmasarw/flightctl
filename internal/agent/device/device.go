@@ -22,6 +22,7 @@ import (
 	"github.com/flightctl/flightctl/internal/agent/device/lifecycle"
 	"github.com/flightctl/flightctl/internal/agent/device/os"
 	"github.com/flightctl/flightctl/internal/agent/device/policy"
+	"github.com/flightctl/flightctl/internal/agent/device/registryconfig"
 	"github.com/flightctl/flightctl/internal/agent/device/resource"
 	"github.com/flightctl/flightctl/internal/agent/device/spec"
 	"github.com/flightctl/flightctl/internal/agent/device/status"
@@ -37,6 +38,7 @@ type Agent struct {
 	firmwarePolicy         *firmwarepolicy.Manager
 	firmwarePolicyUpdates  spec.Watcher
 	firmwarePolicyChecked  bool
+	firmwareReadiness      firmwareAdmission
 	name                   string
 	systemdClient          *client.Systemd
 	deviceWriter           fileio.Writer
@@ -56,6 +58,7 @@ type Agent struct {
 	podmanClient           *client.Podman
 	prefetchManager        dependency.PrefetchManager
 	pullConfigResolver     dependency.PullConfigResolver
+	registryConfig         registryconfig.Manager
 	pruningManager         imagepruning.Manager
 	caps                   os.Capabilities
 
@@ -85,6 +88,15 @@ func WithPendingRollbackResult(result *spec.RollbackInfo) AgentOption {
 	}
 }
 
+type firmwareAdmission interface {
+	CheckAdmission(context.Context, *v1beta1.FirmwareSpec) error
+}
+
+// WithFirmwareReadiness supplies the firmware admission check.
+func WithFirmwareReadiness(readiness firmwareAdmission) AgentOption {
+	return func(a *Agent) { a.firmwareReadiness = readiness }
+}
+
 // NewAgent creates a new device agent.
 func NewAgent(
 	name string,
@@ -108,6 +120,7 @@ func NewAgent(
 	podmanClient *client.Podman,
 	prefetchManager dependency.PrefetchManager,
 	pullConfigResolver dependency.PullConfigResolver,
+	registryConfig registryconfig.Manager,
 	pruningManager imagepruning.Manager,
 	caps os.Capabilities,
 	criticalCh <-chan struct{},
@@ -137,6 +150,7 @@ func NewAgent(
 		podmanClient:           podmanClient,
 		prefetchManager:        prefetchManager,
 		pullConfigResolver:     pullConfigResolver,
+		registryConfig:         registryConfig,
 		pruningManager:         pruningManager,
 		caps:                   caps,
 		criticalCh:             criticalCh,
@@ -170,7 +184,12 @@ func (a *Agent) Run(ctx context.Context) error {
 }
 
 func (a *Agent) sync(ctx context.Context, current, desired *v1beta1.Device) error {
-	if !spec.IsRollback(current, desired) {
+	if spec.IsRollback(current, desired) {
+		// Registry sync needs the restored endpoint before probing the live runtime.
+		if err := a.configController.Sync(ctx, current.Spec, desired.Spec, config.WithOnlyFile(client.DefaultCRIConfigPath)); err != nil {
+			return fmt.Errorf("%w: %w: restore CRI configuration: %w", errors.ErrPhaseApplyingUpdate, errors.ErrComponentConfig, err)
+		}
+	} else {
 		if err := a.beforeUpdate(ctx, current, desired); err != nil {
 			return fmt.Errorf("%w: %w", errors.ErrPhasePreparing, err)
 		}
@@ -258,6 +277,10 @@ func (a *Agent) syncDeviceSpec(ctx context.Context) {
 		return
 	}
 
+	if a.holdFirmwareUpdate(ctx, current, desired) {
+		return
+	}
+
 	if err := a.checkPackageModeSpecCompat(desired); err != nil {
 		a.log.Errorf("Spec rejected for package-mode device: %v", err)
 		if a.specManager.IsUpgrading() {
@@ -322,8 +345,7 @@ func (a *Agent) syncDeviceSpec(ctx context.Context) {
 		return
 	}
 
-	defer a.pullConfigResolver.Cleanup()
-	defer a.prefetchManager.Cleanup()
+	defer a.cleanupUpdate()
 
 	// skip status update if the device is in a steady state and not upgrading.
 	// also ensures previous failed status is not overwritten.
@@ -363,6 +385,54 @@ func (a *Agent) syncDeviceSpec(ctx context.Context) {
 			// Don't return error - pruning failures must not block reconciliation
 		}
 	}
+}
+
+func (a *Agent) holdFirmwareUpdate(ctx context.Context, current, desired *v1beta1.Device) bool {
+	err := a.checkFirmwareAdmission(ctx, current, desired)
+	if err == nil {
+		return false
+	}
+	a.readyToUpdateVersion = ""
+	if ctx.Err() == nil {
+		if err := a.statusManager.UpdateCondition(ctx, v1beta1.Condition{
+			Type: v1beta1.ConditionTypeDeviceUpdating, Status: v1beta1.ConditionStatusTrue,
+			Reason: "FirmwareAdmissionHeld", Message: err.Error(),
+		}); err != nil {
+			a.log.Warnf("Failed setting firmware admission status: %v", err)
+		}
+	}
+	return true
+}
+
+func firmwareAttemptOutstanding(status *v1beta1.DeviceStatus) bool {
+	if status == nil || status.Firmware == nil || status.Firmware.Attempt == nil {
+		return false
+	}
+	switch status.Firmware.Attempt.Phase {
+	case v1beta1.FirmwareAttemptPhaseSucceeded, v1beta1.FirmwareAttemptPhaseFailed, v1beta1.FirmwareAttemptPhaseCanceled:
+		return false
+	default:
+		return true
+	}
+}
+
+func (a *Agent) checkFirmwareAdmission(ctx context.Context, current, desired *v1beta1.Device) error {
+	var target *v1beta1.FirmwareSpec
+	if desired.Spec != nil {
+		target = desired.Spec.Firmware
+	}
+	mayMutate := target != nil || (current.Spec != nil && current.Spec.Firmware != nil) ||
+		firmwareAttemptOutstanding(current.Status) || firmwareAttemptOutstanding(desired.Status)
+	if !mayMutate && a.firmwareReadiness != nil {
+		mayMutate = firmwareAttemptOutstanding(a.statusManager.Get(ctx))
+	}
+	if !mayMutate {
+		return nil
+	}
+	if a.firmwareReadiness == nil {
+		return errors.ErrFirmwareAdmissionHeld
+	}
+	return a.firmwareReadiness.CheckAdmission(ctx, target)
 }
 
 // checkPackageModeSpecCompat validates that a package-mode device can satisfy
@@ -426,8 +496,7 @@ func (a *Agent) handleFailedUpgrade(ctx context.Context, current, desired *v1bet
 		outcome = v1beta1.DeviceUpdateContextRollbackFailed
 		cause = rollbackErr.Error()
 	}
-	a.pullConfigResolver.Cleanup()
-	a.prefetchManager.Cleanup()
+	a.cleanupUpdate()
 	originalError := formatSyncErrorMessage(desired, syncErr)
 	a.log.Error(fmt.Sprintf("Failed to update to renderedVersion: %s: %v", desired.Version(), syncErr), errors.FormatError(syncErr).Timestamp)
 	result := spec.RollbackInfo{
@@ -718,6 +787,9 @@ func (a *Agent) beforeUpdate(ctx context.Context, current, desired *v1beta1.Devi
 	}
 
 	a.pullConfigResolver.BeforeUpdate(desired.Spec)
+	if err := a.registryConfig.BeforeUpdate(ctx, current.Spec, desired.Spec); err != nil {
+		return fmt.Errorf("%w: %w", errors.ErrComponentConfig, err)
+	}
 
 	a.prefetchManager.RegisterOCICollector(a.appManager)
 	if a.specManager.ShouldApplyOSImageUpdate() {
@@ -795,6 +867,11 @@ func (a *Agent) syncDevice(ctx context.Context, current, desired *v1beta1.Device
 		}
 	}
 
+	handlerOutputs, err := a.registryConfig.Sync(ctx, desired.Spec)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errors.ErrComponentConfig, err)
+	}
+
 	if err := a.applicationsController.Sync(ctx, current.Spec, desired.Spec); err != nil {
 		return fmt.Errorf("%w: %w", errors.ErrComponentApplications, err)
 	}
@@ -803,7 +880,7 @@ func (a *Agent) syncDevice(ctx context.Context, current, desired *v1beta1.Device
 		return fmt.Errorf("%w: %w", errors.ErrComponentHooks, err)
 	}
 
-	if err := a.configController.Sync(ctx, current.Spec, desired.Spec); err != nil {
+	if err := a.configController.Sync(ctx, current.Spec, desired.Spec, config.WithHandlerOutputPaths(handlerOutputs)); err != nil {
 		return fmt.Errorf("%w: %w", errors.ErrComponentConfig, err)
 	}
 
@@ -837,6 +914,10 @@ func (a *Agent) systemdControllerSync(_ context.Context, desired *v1beta1.Device
 func (a *Agent) afterUpdate(ctx context.Context, current, desired *v1beta1.DeviceSpec) error {
 	a.log.Debug("Executing after update actions")
 	defer a.log.Debug("Finished executing after update actions")
+
+	if err := a.registryConfig.AfterUpdate(ctx, desired); err != nil {
+		return fmt.Errorf("%w: %w", errors.ErrComponentConfig, err)
+	}
 
 	// execute after update for lifecycle
 	if err := a.lifecycleManager.AfterUpdate(ctx, current, desired); err != nil {
@@ -939,8 +1020,7 @@ func (a *Agent) handleSyncError(ctx context.Context, desired *v1beta1.Device, sy
 		conditionUpdate.Reason = string(v1beta1.UpdateStateError)
 		conditionUpdate.Message = formatSyncErrorMessage(desired, syncErr)
 		conditionUpdate.Status = v1beta1.ConditionStatusFalse
-		a.pullConfigResolver.Cleanup()
-		a.prefetchManager.Cleanup()
+		a.cleanupUpdate()
 		a.log.Error(msg, se.Timestamp)
 	} else {
 		msg := fmt.Sprintf("Failed to update to renderedVersion: %s: retrying: %v", version, syncErr.Error())
@@ -954,6 +1034,14 @@ func (a *Agent) handleSyncError(ctx context.Context, desired *v1beta1.Device, sy
 	}
 	if err := a.statusManager.UpdateCondition(ctx, conditionUpdate); err != nil {
 		a.log.Warnf("Failed to update device status condition: %v", err)
+	}
+}
+
+func (a *Agent) cleanupUpdate() {
+	a.prefetchManager.Cleanup()
+	a.pullConfigResolver.Cleanup()
+	if err := a.registryConfig.Cleanup(); err != nil {
+		a.log.Warnf("Cleaning up staged registry configuration: %v", err)
 	}
 }
 

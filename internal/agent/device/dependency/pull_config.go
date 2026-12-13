@@ -2,11 +2,15 @@ package dependency
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"sync"
 
 	"github.com/flightctl/flightctl/api/core/v1beta1"
 	"github.com/flightctl/flightctl/internal/agent/client"
+	"github.com/flightctl/flightctl/internal/agent/device/config"
 	"github.com/flightctl/flightctl/internal/agent/device/fileio"
+	"github.com/flightctl/flightctl/internal/consts"
 	"github.com/flightctl/flightctl/pkg/log"
 )
 
@@ -16,6 +20,30 @@ type PullConfigSpec struct {
 	Paths []string
 	// OptionFn creates a client option from the resolved path.
 	OptionFn func(string) client.ClientOption
+	// UseDeliveredRegistryConfig enables authored precedence, staged auth, and staged transport.
+	// Paths are ordered authored candidates, with the managed destination
+	// first; without paths only transport applies.
+	UseDeliveredRegistryConfig bool
+	User                       v1beta1.Username
+}
+
+// CRIConfigSpec describes the crictl endpoint configuration.
+func CRIConfigSpec() PullConfigSpec {
+	return PullConfigSpec{Paths: []string{client.DefaultCRIConfigPath}, OptionFn: client.WithCRIConfig}
+}
+
+// NewCRIRuntimeResolver resolves the same endpoint configuration as workload pulls.
+// A nil spec probes the live crictl configuration.
+func NewCRIRuntimeResolver(log *log.PrefixLogger, factory fileio.ReadWriterFactory, cri *client.CRI) func(context.Context, *v1beta1.DeviceSpec) (*client.CRIRuntimeInfo, error) {
+	return func(ctx context.Context, desired *v1beta1.DeviceSpec) (*client.CRIRuntimeInfo, error) {
+		if desired == nil {
+			return cri.ImageRuntimeInfo(ctx, client.WithCRIConfig(client.DefaultCRIConfigPath))
+		}
+		resolver := NewPullConfigResolver(log, factory)
+		defer resolver.Cleanup()
+		resolver.BeforeUpdate(desired)
+		return cri.ImageRuntimeInfo(ctx, resolver.Options(CRIConfigSpec())()...)
+	}
 }
 
 // PullConfigResolver manages the lifecycle of pull configurations
@@ -27,11 +55,25 @@ type PullConfigResolver interface {
 
 	// Options returns a lazy function that resolves configs when called.
 	// For each PullConfigSpec, tries paths in order until one is found.
-	// Results are cached; subsequent calls with same paths return cached values.
+	// Ordinary lookups are cached; delivered chart auth follows the live files.
 	Options(specs ...PullConfigSpec) ClientOptsFn
 
 	// Cleanup cleans up all resolved configurations (temp files).
 	Cleanup()
+}
+
+// GeneratedConfigSource provides private staging for registry configuration.
+type GeneratedConfigSource interface {
+	StagedPath(livePath string) (string, bool)
+	IsManagedAuth(livePath string) (bool, error)
+	StagedTransport() client.RegistryTransport
+	StageAuthoredAuth(user v1beta1.Username, data []byte) (string, error)
+}
+
+type PullConfigResolverOption func(*pullConfigResolver)
+
+func WithGeneratedConfigSource(src GeneratedConfigSource) PullConfigResolverOption {
+	return func(r *pullConfigResolver) { r.generated = src }
 }
 
 type resolvedConfig struct {
@@ -43,18 +85,21 @@ type resolvedConfig struct {
 type pullConfigResolver struct {
 	log       *log.PrefixLogger
 	rwFactory fileio.ReadWriterFactory
+	generated GeneratedConfigSource
 
 	mu       sync.Mutex
 	desired  *v1beta1.DeviceSpec
+	authored config.AuthoredFiles
 	resolved map[string]*resolvedConfig
 }
 
 // NewPullConfigResolver creates a new PullConfigResolver.
-func NewPullConfigResolver(log *log.PrefixLogger, rwFactory fileio.ReadWriterFactory) PullConfigResolver {
-	return &pullConfigResolver{
-		log:       log,
-		rwFactory: rwFactory,
+func NewPullConfigResolver(log *log.PrefixLogger, rwFactory fileio.ReadWriterFactory, opts ...PullConfigResolverOption) PullConfigResolver {
+	r := &pullConfigResolver{log: log, rwFactory: rwFactory}
+	for _, opt := range opts {
+		opt(r)
 	}
+	return r
 }
 
 func (r *pullConfigResolver) BeforeUpdate(desired *v1beta1.DeviceSpec) {
@@ -63,6 +108,14 @@ func (r *pullConfigResolver) BeforeUpdate(desired *v1beta1.DeviceSpec) {
 
 	oldDesired := r.desired
 	r.desired = desired
+	r.authored = nil
+	if desired != nil {
+		var err error
+		r.authored, err = config.NewAuthoredFiles(desired.Config)
+		if err != nil {
+			r.log.Warnf("Failed to index authored pull configuration: %v", err)
+		}
+	}
 
 	if oldDesired == nil {
 		r.resolved = make(map[string]*resolvedConfig)
@@ -75,15 +128,15 @@ func (r *pullConfigResolver) BeforeUpdate(desired *v1beta1.DeviceSpec) {
 	}
 
 	for path, cached := range r.resolved {
-		newFile := r.authFromSpec(desired, path)
+		newFile, authored := r.authored.File(path)
 
 		// exists only on disk
-		if newFile == nil && cached.inlineContent == nil {
+		if !authored && cached.inlineContent == nil {
 			continue
 		}
 
 		// exists inline in the spec
-		if newFile != nil {
+		if authored {
 			content, err := newFile.ContentsDecoded()
 			if err == nil && bytes.Equal(content, cached.inlineContent) {
 				continue
@@ -107,31 +160,97 @@ func (r *pullConfigResolver) Options(specs ...PullConfigSpec) ClientOptsFn {
 		}
 
 		var opts []client.ClientOption
+		useDeliveredConfig := false
+		useHelmChartTransport := false
 		for _, spec := range specs {
-			for _, path := range spec.Paths {
-				if cached, ok := r.resolved[path]; ok {
-					r.log.Debugf("Using cached inline config from device spec for %s", path)
-					opts = append(opts, spec.OptionFn(cached.path))
-					break
-				}
-
-				resolved, found := r.resolve(path)
-				if !found {
-					continue
-				}
-
-				r.resolved[path] = resolved
-				opts = append(opts, spec.OptionFn(resolved.path))
-				break
+			chartAuth := spec.UseDeliveredRegistryConfig && len(spec.Paths) > 0 && spec.Paths[0] == consts.HelmRegistryConfigPath
+			useDeliveredConfig = useDeliveredConfig || spec.UseDeliveredRegistryConfig
+			useHelmChartTransport = useHelmChartTransport || chartAuth
+			if opt := r.resolveOption(spec, chartAuth); opt != nil {
+				opts = append(opts, opt)
+			}
+		}
+		if useDeliveredConfig && r.generated != nil {
+			if transport := r.generated.StagedTransport(); len(transport.Insecure) > 0 || (useHelmChartTransport && len(transport.HelmCharts) > 0) {
+				opts = append(opts, client.WithRegistryTransport(transport))
 			}
 		}
 		return opts
 	}
 }
 
+func (r *pullConfigResolver) resolveOption(spec PullConfigSpec, chartAuth bool) client.ClientOption {
+	paths := spec.Paths
+	if len(paths) == 0 {
+		return nil
+	}
+	if spec.UseDeliveredRegistryConfig {
+		if path, ok := r.authored.First(paths); ok {
+			chosen, err := r.stageAuthoredAuth(spec.User, path)
+			return client.WithRequiredPullSecret(chosen, err)
+		}
+		if r.generated != nil {
+			if staged, ok := r.generated.StagedPath(paths[0]); ok {
+				return client.WithRequiredPullSecret(staged, nil)
+			}
+		}
+		if chartAuth {
+			return r.resolveLiveChartAuth(spec)
+		}
+		// The runtime owns native lookup for disk-only fallback candidates.
+		paths = paths[:1]
+	}
+	for _, path := range paths {
+		if cached, ok := r.resolved[path]; ok {
+			r.log.Debugf("Using cached inline config from device spec for %s", path)
+			return spec.OptionFn(cached.path)
+		}
+		if resolved, ok := r.resolve(path); ok {
+			r.resolved[path] = resolved
+			return spec.OptionFn(resolved.path)
+		}
+	}
+	return nil
+}
+
+func (r *pullConfigResolver) resolveLiveChartAuth(spec PullConfigSpec) client.ClientOption {
+	// Read live paths on each pull so selection follows registry configuration syncs.
+	for i, path := range spec.Paths {
+		if i > 0 && r.generated != nil {
+			managed, err := r.generated.IsManagedAuth(path)
+			if err != nil {
+				return client.WithRequiredPullSecret("", fmt.Errorf("check chart auth fallback %q: %w", path, err))
+			}
+			if managed {
+				continue
+			}
+		}
+		if resolved, ok := r.resolve(path); ok {
+			return spec.OptionFn(resolved.path)
+		}
+	}
+	return nil
+}
+
+func (r *pullConfigResolver) stageAuthoredAuth(user v1beta1.Username, path string) (string, error) {
+	file, _ := r.authored.File(path)
+	data, err := file.ContentsDecoded()
+	if err != nil {
+		return "", fmt.Errorf("decode authored pull secret %q: %w", path, err)
+	}
+	if r.generated == nil {
+		return "", fmt.Errorf("no staging source for authored pull secret %q", path)
+	}
+	staged, err := r.generated.StageAuthoredAuth(user, data)
+	if err != nil {
+		return "", fmt.Errorf("stage authored pull secret %q: %w", path, err)
+	}
+	return staged, nil
+}
+
 func (r *pullConfigResolver) resolve(configPath string) (*resolvedConfig, bool) {
-	specFile := r.authFromSpec(r.desired, configPath)
-	if specFile != nil {
+	specFile, authored := r.authored.File(configPath)
+	if authored {
 		readWriter, err := r.rwFactory(specFile.User)
 		if err != nil {
 			r.log.Warnf("Failed to create read/writer for user %s: %v", specFile.User, err)
@@ -203,33 +322,6 @@ func (r *pullConfigResolver) resolve(configPath string) (*resolvedConfig, bool) 
 	return nil, false
 }
 
-func (r *pullConfigResolver) authFromSpec(device *v1beta1.DeviceSpec, authPath string) *v1beta1.FileSpec {
-	if device == nil || device.Config == nil {
-		return nil
-	}
-
-	for _, provider := range *device.Config {
-		pType, err := provider.Type()
-		if err != nil {
-			continue
-		}
-		if pType != v1beta1.InlineConfigProviderType {
-			continue
-		}
-		spec, err := provider.AsInlineConfigProviderSpec()
-		if err != nil {
-			continue
-		}
-		for _, file := range spec.Inline {
-			if file.Path == authPath {
-				return &file
-			}
-		}
-	}
-
-	return nil
-}
-
 func (r *pullConfigResolver) Cleanup() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -241,4 +333,5 @@ func (r *pullConfigResolver) Cleanup() {
 	}
 	r.resolved = nil
 	r.desired = nil
+	r.authored = nil
 }

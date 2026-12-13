@@ -108,6 +108,7 @@ const (
 	ConditionTypeCertificateSigningRequestDenied      ConditionType = "Denied"
 	ConditionTypeCertificateSigningRequestFailed      ConditionType = "Failed"
 	ConditionTypeCertificateSigningRequestTPMVerified ConditionType = "TPMVerified"
+	ConditionTypeDeviceAgentCompatible                ConditionType = "AgentCompatible"
 	ConditionTypeDeviceDecommissioning                ConditionType = "DeviceDecommissioning"
 	ConditionTypeDeviceDeltaPreparing                 ConditionType = "DeviceDeltaPreparing"
 	ConditionTypeDeviceEnrollmentCredentialRevoked    ConditionType = "EnrollmentCredentialRevoked"
@@ -1825,7 +1826,7 @@ type DeviceSpec struct {
 	// Decommissioning Metadata about a device decommissioning request.
 	Decommissioning *DeviceDecommission `json:"decommissioning,omitempty"`
 
-	// Firmware FirmwareSpec declares the desired firmware of a device: the approved updater release that applies it, the qualified firmware profile, the version intent of each managed firmware component and the device tree overlays that must be active. When firmware is absent, the device firmware is unmanaged and its installed firmware is left unchanged.
+	// Firmware Desired firmware is expressed in the approved updater release's configuration object. When firmware is absent, installed device firmware is left unmanaged.
 	Firmware *FirmwareSpec `json:"firmware,omitempty"`
 
 	// Os Either a specific OCI image reference, or a reference to a catalog item version that can be resolved to an OCI image ref.
@@ -1954,6 +1955,9 @@ type DeviceSystemInfo struct {
 	// OciDeltaVersion Version reported by `oci-delta --version`, or from Go module build information when that flag is unsupported. Absent when oci-delta is not installed or its version cannot be determined.
 	OciDeltaVersion *string `json:"ociDeltaVersion,omitempty"`
 
+	// OneTimeWindowsEligible Whether this device can consume schedules containing one-time maintenance windows. Omitted when the agent does not report the capability.
+	OneTimeWindowsEligible *bool `json:"oneTimeWindowsEligible,omitempty"`
+
 	// OperatingSystem The Operating System reported by the device.
 	OperatingSystem string `json:"operatingSystem"`
 
@@ -2000,7 +2004,7 @@ type DeviceUpdatePolicySpec struct {
 
 // DeviceUpdatedStatus Current status of the device update.
 type DeviceUpdatedStatus struct {
-	// Info Human readable information about the last device update transition.
+	// Info Human-readable detail about the current update status or last update outcome, including an available failure explanation.
 	Info *string `json:"info,omitempty"`
 
 	// Status Status type of the device update.
@@ -2348,8 +2352,14 @@ type EnrollmentRequestApproval struct {
 	// Labels Labels to set on the device. If replaceLabels is false (default), labels are merged with agent-provided labels from the enrollment request. If replaceLabels is true, labels are used as the complete final set ignoring agent-provided labels.
 	Labels *map[string]string `json:"labels,omitempty"`
 
+	// Reason Actor-supplied reason of up to 1,024 characters, recorded in status.rejection.reason when rejecting an enrollment request. Defaults to "Manually rejected" when omitted or blank, and is only allowed when approved is false. The limit applies to the trimmed value.
+	Reason *string `json:"reason,omitempty"`
+
 	// ReplaceLabels Controls whether labels are merged or replaced during approval. If false (default), labels are merged with agent-provided labels from the enrollment request. If true, labels are used as the complete final set and agent-provided labels are ignored.
 	ReplaceLabels *bool `json:"replaceLabels,omitempty"`
+
+	// ResourceVersion Expected EnrollmentRequest resource version. Required to explicitly approve a manually rejected request; for pending requests it prevents a decision that races another decision.
+	ResourceVersion *string `json:"resourceVersion,omitempty"`
 }
 
 // EnrollmentRequestApprovalStatus defines model for EnrollmentRequestApprovalStatus.
@@ -2366,8 +2376,14 @@ type EnrollmentRequestApprovalStatus struct {
 	// Labels Labels to set on the device. If replaceLabels is false (default), labels are merged with agent-provided labels from the enrollment request. If replaceLabels is true, labels are used as the complete final set ignoring agent-provided labels.
 	Labels *map[string]string `json:"labels,omitempty"`
 
+	// Reason Actor-supplied reason of up to 1,024 characters, recorded in status.rejection.reason when rejecting an enrollment request. Defaults to "Manually rejected" when omitted or blank, and is only allowed when approved is false. The limit applies to the trimmed value.
+	Reason *string `json:"reason,omitempty"`
+
 	// ReplaceLabels Controls whether labels are merged or replaced during approval. If false (default), labels are merged with agent-provided labels from the enrollment request. If true, labels are used as the complete final set and agent-provided labels are ignored.
 	ReplaceLabels *bool `json:"replaceLabels,omitempty"`
+
+	// ResourceVersion Expected EnrollmentRequest resource version. Required to explicitly approve a manually rejected request; for pending requests it prevents a decision that races another decision.
+	ResourceVersion *string `json:"resourceVersion,omitempty"`
 }
 
 // EnrollmentRequestList EnrollmentRequestList is a list of EnrollmentRequest.
@@ -2383,6 +2399,18 @@ type EnrollmentRequestList struct {
 
 	// Metadata ListMeta describes metadata that synthetic resources must have, including lists and various status objects. A resource may have only one of {ObjectMeta, ListMeta}.
 	Metadata ListMeta `json:"metadata"`
+}
+
+// EnrollmentRequestRejectionStatus EnrollmentRequestRejectionStatus is the retained server-owned snapshot of a committed manual rejection.
+type EnrollmentRequestRejectionStatus struct {
+	// Reason The actor-supplied rejection reason, or "Manually rejected" when none was provided.
+	Reason string `json:"reason"`
+
+	// RejectedAt The time at which the request was rejected.
+	RejectedAt time.Time `json:"rejectedAt"`
+
+	// RejectedBy The name of the rejecter.
+	RejectedBy string `json:"rejectedBy"`
 }
 
 // EnrollmentRequestSpec EnrollmentRequestSpec is a description of a EnrollmentRequest's target state.
@@ -2425,6 +2453,9 @@ type EnrollmentRequestStatus struct {
 
 	// EnrollmentPolicyResourceVersion The resource version of the enrollment approval policy used for automatic approval.
 	EnrollmentPolicyResourceVersion *string `json:"enrollmentPolicyResourceVersion,omitempty"`
+
+	// Rejection EnrollmentRequestRejectionStatus is the retained server-owned snapshot of a committed manual rejection.
+	Rejection *EnrollmentRequestRejectionStatus `json:"rejection,omitempty"`
 }
 
 // EnrollmentService EnrollmentService contains information about how to communicate with a Flight Control enrollment service.
@@ -2654,18 +2685,6 @@ type FirmwareBudgetKey = string
 // FirmwareCancellationReason Reason a firmware attempt was canceled. It is required when the attempt phase is Canceled.
 type FirmwareCancellationReason string
 
-// FirmwareComponentSpec FirmwareComponentSpec declares the version intent for one firmware component.
-type FirmwareComponentSpec struct {
-	// ArtifactDigest SHA-256 digest of the artifact to select when several artifacts provide the requested version.
-	ArtifactDigest *string `json:"artifactDigest,omitempty"`
-
-	// Name Name of the firmware component, a lowercase RFC 1123 label. It must be unique across the components and overlays of the firmware specification.
-	Name string `json:"name"`
-
-	// Version FirmwareVersionConstraints expresses version intent using the firmware's own version semantics rather than semantic versioning. Set at least one of exact, minimum or maximum, or set latest to true. All set constraints apply together. Versions are compared by the updater on the device, not by the service.
-	Version FirmwareVersionConstraints `json:"version"`
-}
-
 // FirmwareComponentState Observed state of a firmware component or overlay.
 type FirmwareComponentState string
 
@@ -2747,30 +2766,6 @@ type FirmwareObservationBackend struct {
 	Updater string `json:"updater"`
 }
 
-// FirmwareOverlayCompatibility FirmwareOverlayCompatibility names a firmware component and, optionally, the range of its versions that an overlay is compatible with.
-type FirmwareOverlayCompatibility struct {
-	// Component Name of the firmware component.
-	Component string `json:"component"`
-
-	// Exact Exact compatible firmware version.
-	Exact *string `json:"exact,omitempty"`
-
-	// Maximum Highest compatible firmware version.
-	Maximum *string `json:"maximum,omitempty"`
-
-	// Minimum Lowest compatible firmware version.
-	Minimum *string `json:"minimum,omitempty"`
-}
-
-// FirmwareOverlaySpec FirmwareOverlaySpec declares a required device tree overlay and the firmware it is compatible with. The updater configuration defines the overlay's artifact source, format and signature.
-type FirmwareOverlaySpec struct {
-	// CompatibleFirmware Firmware components, and optionally their version ranges, that the overlay is compatible with.
-	CompatibleFirmware []FirmwareOverlayCompatibility `json:"compatibleFirmware"`
-
-	// Name Name of the overlay. It must be unique across the components and overlays of the firmware specification.
-	Name string `json:"name"`
-}
-
 // FirmwareRecoveryAction FirmwareRecoveryAction describes an operator action that recovers from a firmware failure.
 type FirmwareRecoveryAction struct {
 	// Code Identifier of the recovery action.
@@ -2807,17 +2802,8 @@ type FirmwareSelectedSource struct {
 	Kind string `json:"kind"`
 }
 
-// FirmwareSpec FirmwareSpec declares the desired firmware of a device: the approved updater release that applies it, the qualified firmware profile, the version intent of each managed firmware component and the device tree overlays that must be active. When firmware is absent, the device firmware is unmanaged and its installed firmware is left unchanged.
+// FirmwareSpec Desired firmware is expressed in the approved updater release's configuration object. When firmware is absent, installed device firmware is left unmanaged.
 type FirmwareSpec struct {
-	// Components Firmware components to manage, each with its version intent. Component and overlay names must be unique across the firmware specification. Removing a component stops managing it without restoring earlier firmware.
-	Components []FirmwareComponentSpec `json:"components"`
-
-	// Overlays Device tree overlays that must be active. Every listed overlay is required. An empty list requests the removal of previously managed overlays.
-	Overlays []FirmwareOverlaySpec `json:"overlays"`
-
-	// Profile Name of the qualified firmware profile for the device hardware. In a fleet template the value may use template parameters.
-	Profile string `json:"profile"`
-
 	// RetryGeneration Counter that requests a new firmware attempt with unchanged versions and artifacts. Increase it only after the cause of a failed attempt has been resolved. It is not a command to force flashing.
 	RetryGeneration *int64 `json:"retryGeneration,omitempty"`
 
@@ -2839,11 +2825,17 @@ type FirmwareStatus struct {
 	// ObservedAt Time at which the firmware status was observed.
 	ObservedAt time.Time `json:"observedAt"`
 
-	// Support FirmwareSupportStatus reports whether the agent can manage firmware on the device and which updater releases it can run. Agents that support firmware report it even when no firmware is managed.
-	Support FirmwareSupportStatus `json:"support"`
+	// ObservedBootTimeNs Diagnostic monotonic nanoseconds since boot when the observation was collected.
+	ObservedBootTimeNs *int64 `json:"observedBootTimeNs,omitempty"`
+
+	// ReportSequence Durable sequence for ordering firmware reports across boots. Required on full firmware status writes. Older stored statuses may omit it.
+	ReportSequence *int64 `json:"reportSequence,omitempty"`
+
+	// Support FirmwareSupportStatus reports whether the agent can manage firmware on the device and which updater releases it can run. Agents report readiness even when no firmware is managed. Omission of support from a firmware status means eligibility is unknown.
+	Support *FirmwareSupportStatus `json:"support,omitempty"`
 }
 
-// FirmwareSupportStatus FirmwareSupportStatus reports whether the agent can manage firmware on the device and which updater releases it can run. Agents that support firmware report it even when no firmware is managed.
+// FirmwareSupportStatus FirmwareSupportStatus reports whether the agent can manage firmware on the device and which updater releases it can run. Agents report readiness even when no firmware is managed. Omission of support from a firmware status means eligibility is unknown.
 type FirmwareSupportStatus struct {
 	// ApiVersion Version of the firmware support contract that the agent reports.
 	ApiVersion int `json:"apiVersion"`
@@ -2887,7 +2879,7 @@ type FirmwareSupportedUpdater struct {
 
 // FirmwareUpdaterSpec FirmwareUpdaterSpec selects the approved updater release that applies the firmware, by exact name and version, together with its updater-specific configuration. Executable paths, runtime flags, privileges and trust anchors are not configurable; the approved updater release defines them.
 type FirmwareUpdaterSpec struct {
-	// Config Updater-specific configuration, such as resource mappings, candidate firmware releases and their artifact sources. The closed configuration schema of the selected updater release defines every allowed field. In a fleet template, only string fields that the updater release designates as templatable may use template parameters.
+	// Config Updater-specific desired state and configuration. The updater defines its target model, version intent, and artifact sources. The closed configuration schema of the selected updater release defines every allowed field. In a fleet template, only string fields that the updater release designates as templatable may use template parameters.
 	Config map[string]interface{} `json:"config"`
 
 	// Name Name of the approved updater. In a fleet template the value may use template parameters.
@@ -2895,21 +2887,6 @@ type FirmwareUpdaterSpec struct {
 
 	// Version Exact version of the approved updater release. In a fleet template the value may use template parameters.
 	Version string `json:"version"`
-}
-
-// FirmwareVersionConstraints FirmwareVersionConstraints expresses version intent using the firmware's own version semantics rather than semantic versioning. Set at least one of exact, minimum or maximum, or set latest to true. All set constraints apply together. Versions are compared by the updater on the device, not by the service.
-type FirmwareVersionConstraints struct {
-	// Exact Exact firmware version to select.
-	Exact *string `json:"exact,omitempty"`
-
-	// Latest Whether to select the newest compatible version that satisfies the other constraints.
-	Latest *bool `json:"latest,omitempty"`
-
-	// Maximum Highest acceptable firmware version.
-	Maximum *string `json:"maximum,omitempty"`
-
-	// Minimum Lowest acceptable firmware version.
-	Minimum *string `json:"minimum,omitempty"`
 }
 
 // Fleet Fleet represents a set of devices.
@@ -4420,7 +4397,7 @@ type TemplateVersionStatus struct {
 	// Decommissioning Metadata about a device decommissioning request.
 	Decommissioning *DeviceDecommission `json:"decommissioning,omitempty"`
 
-	// Firmware FirmwareSpec declares the desired firmware of a device: the approved updater release that applies it, the qualified firmware profile, the version intent of each managed firmware component and the device tree overlays that must be active. When firmware is absent, the device firmware is unmanaged and its installed firmware is left unchanged.
+	// Firmware Desired firmware is expressed in the approved updater release's configuration object. When firmware is absent, installed device firmware is left unmanaged.
 	Firmware *FirmwareSpec `json:"firmware,omitempty"`
 
 	// Os Either a specific OCI image reference, or a reference to a catalog item version that can be resolved to an OCI image ref.
@@ -4604,7 +4581,7 @@ type ListCertificateSigningRequestsParams struct {
 	// LabelSelector A selector to restrict the list of returned objects by their labels. Defaults to everything.
 	LabelSelector *string `form:"labelSelector,omitempty" json:"labelSelector,omitempty"`
 
-	// FieldSelector A selector to restrict the list of returned objects by their fields, supporting operators like '=', '==', and '!=' (e.g., "key1=value1,key2!=value2").
+	// FieldSelector A selector to restrict the list of returned objects by their fields, supporting operators like '=', '==', and '!=' (e.g., "key1=value1,key2!=value2"). Use "enrollmentCredential=true" to select CSRs whose spec.signerName is the service's configured enrollment signer, and "enrollmentCredential=false" for any other signer. enrollmentCredential supports only '=', '==', and '!='.
 	FieldSelector *string `form:"fieldSelector,omitempty" json:"fieldSelector,omitempty"`
 
 	// Limit The maximum number of results returned in the list response. The server will set the 'continue' field in the list response if more results exist. The continue value may then be specified as parameter in a subsequent query.
@@ -5070,6 +5047,14 @@ func (a *DeviceSystemInfo) UnmarshalJSON(b []byte) error {
 		delete(object, "ociDeltaVersion")
 	}
 
+	if raw, found := object["oneTimeWindowsEligible"]; found {
+		err = json.Unmarshal(raw, &a.OneTimeWindowsEligible)
+		if err != nil {
+			return fmt.Errorf("error reading 'oneTimeWindowsEligible': %w", err)
+		}
+		delete(object, "oneTimeWindowsEligible")
+	}
+
 	if raw, found := object["operatingSystem"]; found {
 		err = json.Unmarshal(raw, &a.OperatingSystem)
 		if err != nil {
@@ -5166,6 +5151,13 @@ func (a DeviceSystemInfo) MarshalJSON() ([]byte, error) {
 		object["ociDeltaVersion"], err = json.Marshal(a.OciDeltaVersion)
 		if err != nil {
 			return nil, fmt.Errorf("error marshaling 'ociDeltaVersion': %w", err)
+		}
+	}
+
+	if a.OneTimeWindowsEligible != nil {
+		object["oneTimeWindowsEligible"], err = json.Marshal(a.OneTimeWindowsEligible)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'oneTimeWindowsEligible': %w", err)
 		}
 	}
 

@@ -86,6 +86,8 @@ The `device.status.updated.status` field can have the following values:
 | `OutOfDate` | The device is not updating and either not updated to its device spec or - if it is member of a fleet - its spec is not yet of the same template version as its fleet's device template. | `!deviceIsUpdating && (!deviceIsUpdatedToDeviceSpec \|\| (deviceIsManaged && !deviceIsUpdatedToFleetSpec))` |
 | `Unknown` | The device's agent either never reported status or its last reported status was `Updating` and the device has been disconnected since. | `deviceIsDisconnected && lastStatus == Updating` |
 
+A device with `AgentCompatible=False` reports `OutOfDate` regardless of the other rules in this table. The condition identifies which capabilities the agent lacks. Flight Control retains the last successfully rendered version and excludes the blocked device from rollout busy and batch completion counts.
+
 <sup>1</sup> For the detailed definitions derived from the device specs and statuses, see [Helper Definitions](#helper-definitions).
 
 The `device.status.conditions.Updating.Reason` field contains the current state of the update in progress and can take the following values:
@@ -101,13 +103,17 @@ The `device.status.conditions.Updating.Reason` field contains the current state 
 | `Updated` | The agent has successfully completed the update and the device is conforming to its device spec. Note that the device's update status may still be reported as `OutOfDate` if the device spec is not yet at the same version as the fleet's device template. |
 | `Error` | The agent failed to apply the desired spec and will not retry. When a rollback was attempted, check `status.updateContext` for its reported outcome. |
 
+`flightctl get devices` and `flightctl get device NAME` show the current stage beside `Updating` in the `UPDATED` column. The CLI maps `Preparing` to **Downloading** (including preparation before any bytes transfer), `ReadyToUpdate` to **Staged** (ready but possibly waiting for policy), `ApplyingUpdate` to **Applying**, `Rebooting` to **Rebooting**, and `RollingBack` to **Rolling back** (including a rollback reboot). For `Rebooting`, the stage is shown only for a released agent version 1.5 or later; older or unrecognized versions show `Updating (Stage unavailable)` because the reboot direction is ambiguous. An unmapped active reason also shows unavailable detail. `OutOfDate` and `Unknown` have no active stage. In JSON or YAML output, read `status.updated.status` and the active `Updating` condition's `reason`; `status.updated.info` remains the failure explanation.
+
 The optional `device.status.updateContext` field identifies a reported terminal
 rollback result: `RollbackCompleted`, `RollbackFailed`, or `RollbackTimedOut`.
 It appears only with `Updating=False, Reason=Error`. The Updating condition's
 message explains both the failed update and the rollback result or cause.
 An absent field does not imply that rollback succeeded or timed out.
 
-The `device.status.updated.info` field contains human-readable information about the last device update transition.
+The `device.status.updated.info` field contains human-readable detail about the current update status or last outcome.
+For a reported terminal rollback, it includes the update failure and rollback result or cause.
+For fleet-managed devices, this agent explanation takes precedence over an older rollout error. If the fleet's current template fails to render, the new rollout error takes precedence only when it is recorded for that template version. Ordinary failures keep the existing rollout-error priority.
 
 Before a standalone device update, the service can prepare OS and application deltas. While the update is waiting for preparation, `device.status.conditions[]` includes `DeviceDeltaPreparing` with status `True`.
 

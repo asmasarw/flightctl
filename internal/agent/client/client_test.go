@@ -2,11 +2,13 @@ package client
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	api "github.com/flightctl/flightctl/api/core/v1beta1"
 	baseclient "github.com/flightctl/flightctl/internal/client"
 	"github.com/flightctl/flightctl/pkg/log"
 	"github.com/flightctl/flightctl/pkg/poll"
@@ -95,7 +97,7 @@ func TestManagementClient_DeviceNotFoundHandling(t *testing.T) {
 
 		// Call GetRenderedDevice
 		ctx := context.Background()
-		device, statusCode, err := managementClient.GetRenderedDevice(ctx, "test-device", nil)
+		device, statusCode, _, err := managementClient.GetRenderedDevice(ctx, "test-device", nil)
 
 		// Verify the response
 		if err == nil {
@@ -140,7 +142,7 @@ func TestManagementClient_DeviceNotFoundHandling(t *testing.T) {
 
 		// Call GetRenderedDevice
 		ctx := context.Background()
-		device, statusCode, err := managementClient.GetRenderedDevice(ctx, "test-device", nil)
+		device, statusCode, _, err := managementClient.GetRenderedDevice(ctx, "test-device", nil)
 
 		// Verify the response - should be generic 404, not ErrDeviceNotFound
 		require.NoError(err)
@@ -180,11 +182,59 @@ func TestManagementClient_DeviceNotFoundHandling(t *testing.T) {
 
 		// Call GetRenderedDevice
 		ctx := context.Background()
-		device, statusCode, err := managementClient.GetRenderedDevice(ctx, "test-device", nil)
+		device, statusCode, _, err := managementClient.GetRenderedDevice(ctx, "test-device", nil)
 
 		// Verify the response - should be generic 404, not ErrDeviceNotFound
 		require.NoError(err)
 		require.Equal(http.StatusNotFound, statusCode)
 		require.Nil(device)
 	})
+}
+
+func TestManagementClient_GetRenderedDeviceReturnsConsoleOnly202(t *testing.T) {
+	require := require.New(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_, err := w.Write([]byte(`{"apiVersion":"v1beta1","kind":"Device","metadata":{"name":"test-device","annotations":{"device-controller/renderedConsoleOnly":"true"}},"spec":{"consoles":[]}}`))
+		require.NoError(err)
+	}))
+	defer server.Close()
+
+	config := &baseclient.Config{Service: baseclient.Service{Server: server.URL}}
+	retryConfig := poll.Config{BaseDelay: 10 * time.Millisecond, Factor: 2.0, MaxDelay: 100 * time.Millisecond, MaxSteps: 3}
+	logger := log.NewPrefixLogger("test")
+	httpClient, err := NewFromConfig(config, logger, WithHTTPRetry(retryConfig))
+	require.NoError(err)
+	managementClient := NewManagement(httpClient, nil)
+
+	device, statusCode, _, err := managementClient.GetRenderedDevice(context.Background(), "test-device", nil)
+	require.NoError(err)
+	require.Equal(http.StatusAccepted, statusCode)
+	require.NotNil(device)
+	require.Equal("true", (*device.Metadata.Annotations)[api.DeviceAnnotationRenderedConsoleOnly])
+}
+
+func TestUpdateDeviceStatusRecognizesFirmwareSequenceConflict(t *testing.T) {
+	for _, reason := range []string{api.StatusReasonFirmwareReportSequenceConflict, "Conflict"} {
+		t.Run(reason, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				_, err := fmt.Fprintf(w, `{"code":409,"reason":%q}`, reason)
+				require.NoError(t, err)
+			}))
+			defer server.Close()
+			config := &baseclient.Config{Service: baseclient.Service{Server: server.URL}}
+			httpClient, err := NewFromConfig(config, log.NewPrefixLogger("test"))
+			require.NoError(t, err)
+			err = NewManagement(httpClient, nil).UpdateDeviceStatus(context.Background(), "device", api.Device{})
+			require.Error(t, err)
+			if reason == api.StatusReasonFirmwareReportSequenceConflict {
+				require.ErrorIs(t, err, ErrFirmwareReportSequenceConflict)
+			} else {
+				require.NotErrorIs(t, err, ErrFirmwareReportSequenceConflict)
+			}
+		})
+	}
 }

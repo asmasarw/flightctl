@@ -146,7 +146,10 @@ func (m *manager) Status(ctx context.Context, status *v1beta1.DeviceStatus, _ ..
 		m.mu.Unlock()
 	}
 	osMode := m.caps.OsMode
-	status.Capabilities = &v1beta1.DeviceCapabilities{OsMode: &osMode}
+	if status.Capabilities == nil {
+		status.Capabilities = &v1beta1.DeviceCapabilities{}
+	}
+	status.Capabilities.OsMode = &osMode
 	ApplyDeltaSystemInfo(&status.SystemInfo, m.caps)
 	return nil
 }
@@ -274,8 +277,9 @@ func (m *manager) CollectOCITargets(ctx context.Context, current, desired *v1bet
 
 func (m *manager) osPullOptsFn() dependency.ClientOptsFn {
 	return m.pullConfigResolver.Options(dependency.PullConfigSpec{
-		Paths:    []string{consts.OSTreeAuthPath},
-		OptionFn: client.WithPullSecret,
+		Paths:                      []string{consts.OSTreeAuthPath},
+		OptionFn:                   client.WithPullSecret,
+		UseDeliveredRegistryConfig: true,
 	})
 }
 

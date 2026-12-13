@@ -13,6 +13,7 @@ import (
 	reflect "reflect"
 
 	v1beta1 "github.com/flightctl/flightctl/api/core/v1beta1"
+	client "github.com/flightctl/flightctl/internal/agent/client"
 	gomock "go.uber.org/mock/gomock"
 )
 
@@ -79,4 +80,86 @@ func (m *MockPullConfigResolver) Options(specs ...PullConfigSpec) ClientOptsFn {
 func (mr *MockPullConfigResolverMockRecorder) Options(specs ...any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Options", reflect.TypeOf((*MockPullConfigResolver)(nil).Options), specs...)
+}
+
+// MockGeneratedConfigSource is a mock of GeneratedConfigSource interface.
+type MockGeneratedConfigSource struct {
+	ctrl     *gomock.Controller
+	recorder *MockGeneratedConfigSourceMockRecorder
+}
+
+// MockGeneratedConfigSourceMockRecorder is the mock recorder for MockGeneratedConfigSource.
+type MockGeneratedConfigSourceMockRecorder struct {
+	mock *MockGeneratedConfigSource
+}
+
+// NewMockGeneratedConfigSource creates a new mock instance.
+func NewMockGeneratedConfigSource(ctrl *gomock.Controller) *MockGeneratedConfigSource {
+	mock := &MockGeneratedConfigSource{ctrl: ctrl}
+	mock.recorder = &MockGeneratedConfigSourceMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockGeneratedConfigSource) EXPECT() *MockGeneratedConfigSourceMockRecorder {
+	return m.recorder
+}
+
+// IsManagedAuth mocks base method.
+func (m *MockGeneratedConfigSource) IsManagedAuth(livePath string) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "IsManagedAuth", livePath)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// IsManagedAuth indicates an expected call of IsManagedAuth.
+func (mr *MockGeneratedConfigSourceMockRecorder) IsManagedAuth(livePath any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsManagedAuth", reflect.TypeOf((*MockGeneratedConfigSource)(nil).IsManagedAuth), livePath)
+}
+
+// StageAuthoredAuth mocks base method.
+func (m *MockGeneratedConfigSource) StageAuthoredAuth(user v1beta1.Username, data []byte) (string, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "StageAuthoredAuth", user, data)
+	ret0, _ := ret[0].(string)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// StageAuthoredAuth indicates an expected call of StageAuthoredAuth.
+func (mr *MockGeneratedConfigSourceMockRecorder) StageAuthoredAuth(user, data any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StageAuthoredAuth", reflect.TypeOf((*MockGeneratedConfigSource)(nil).StageAuthoredAuth), user, data)
+}
+
+// StagedPath mocks base method.
+func (m *MockGeneratedConfigSource) StagedPath(livePath string) (string, bool) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "StagedPath", livePath)
+	ret0, _ := ret[0].(string)
+	ret1, _ := ret[1].(bool)
+	return ret0, ret1
+}
+
+// StagedPath indicates an expected call of StagedPath.
+func (mr *MockGeneratedConfigSourceMockRecorder) StagedPath(livePath any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StagedPath", reflect.TypeOf((*MockGeneratedConfigSource)(nil).StagedPath), livePath)
+}
+
+// StagedTransport mocks base method.
+func (m *MockGeneratedConfigSource) StagedTransport() client.RegistryTransport {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "StagedTransport")
+	ret0, _ := ret[0].(client.RegistryTransport)
+	return ret0
+}
+
+// StagedTransport indicates an expected call of StagedTransport.
+func (mr *MockGeneratedConfigSourceMockRecorder) StagedTransport() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StagedTransport", reflect.TypeOf((*MockGeneratedConfigSource)(nil).StagedTransport))
 }

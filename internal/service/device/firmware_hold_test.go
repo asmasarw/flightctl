@@ -32,8 +32,7 @@ var holdTerminalPhases = []domain.FirmwareAttemptPhase{
 
 func holdTestFirmware() *domain.FirmwareSpec {
 	var firmware domain.FirmwareSpec
-	if err := json.Unmarshal([]byte(`{"profile":"board-a","updater":{"name":"vendor-updater","version":"1.0.0","config":{}},`+
-		`"components":[{"name":"bios","version":{"exact":"2.0"}}],"overlays":[]}`), &firmware); err != nil {
+	if err := json.Unmarshal([]byte(`{"updater":{"name":"vendor-updater","version":"1.0.0","config":{"targetVersion":"2.0"}}}`), &firmware); err != nil {
 		panic(err)
 	}
 	return &firmware
@@ -41,7 +40,7 @@ func holdTestFirmware() *domain.FirmwareSpec {
 
 func holdTestAttempt(phase domain.FirmwareAttemptPhase) *domain.FirmwareStatus {
 	return &domain.FirmwareStatus{
-		Support:    domain.FirmwareSupportStatus{ApiVersion: 1},
+		Support:    &domain.FirmwareSupportStatus{ApiVersion: 1},
 		Components: []domain.FirmwareComponentStatus{},
 		Attempt:    &domain.FirmwareAttemptStatus{Id: "attempt-1", Phase: phase, Recovery: []domain.FirmwareRecoveryAction{}},
 	}
@@ -131,16 +130,12 @@ func TestUpdateRenderedDeviceFirmwareHold(t *testing.T) {
 		assert.Equal(t, writes, st.device.deviceWrites)
 	})
 
-	t.Run("When firmware state appears before an unchanged render marks the spec valid it should hold instead", func(t *testing.T) {
+	t.Run("When the stored device has firmware state an unchanged render should hold instead", func(t *testing.T) {
 		st, ev, svc := newTestHandler()
 		orgId := uuid.New()
 		holdTestDevice(t, st, orgId, nil, nil, nil)
 		st.device.devices["dev"].Status.Conditions = []domain.Condition{{Type: domain.ConditionTypeDeviceSpecValid, Status: domain.ConditionStatusFalse, Reason: "Invalid"}}
-		st.device.beforeMutate = func(call int) {
-			if call == 2 {
-				st.device.devices["dev"].Status.Firmware = holdTestAttempt(domain.FirmwareAttemptPhaseStaging)
-			}
-		}
+		st.device.devices["dev"].Status.Firmware = holdTestAttempt(domain.FirmwareAttemptPhaseStaging)
 
 		status := svc.UpdateRenderedDevice(context.Background(), orgId, "dev", "config", "apps", "", "hash", "", nil, false, nil)
 

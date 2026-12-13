@@ -41,6 +41,20 @@ protocol, schemas, dependencies, phase access, finite execution limits, budget
 keys, and permitted configuration paths. Changes to these bindings require a new
 release identity. A descriptor by itself never grants current authorization.
 
+The updater publisher defines the desired firmware model in the release's
+closed configuration schema. Device and Fleet writers select an approved
+release and supply its desired state in `spec.firmware.updater.config` (under
+the Device template for a Fleet). The schema defines allowed fields, and the
+release descriptor declares template permissions and Repository references.
+Firmware delivery and execution remain subject to the existing hold.
+
+Protocol 1 prepare requests can carry bounded `selectionInput` bytes encoding
+a JSON object with `intent` and `evidence` documents defined by the updater. The
+`selectionInputDigest` binds the full input, and `intentDigest` binds the
+exact intent bytes within it. The agent requires the input and its digest as
+a pair on prepare and rejects them on verify. The Orin selection fixture
+exercises this extension.
+
 Publisher policy version 1 supports keyed `sigstoreSigned` with embedded base64
 PKIX PEM public-key data and an `exactRepository` signed identity. The repository
 must be explicit and contain no tag or digest. Key paths, keyless policy, and
@@ -200,10 +214,21 @@ operations invokes an updater or grants reboot permission.
 ## Agent policy retention
 
 An agent without firmware work or retained policy does not issue policy requests.
-The sequential engine checks retained current, desired, and rollback specifications
-at startup and observes published targets before download and update scheduling.
-Firmware intent or a retained attempt starts delivery. Unreadable retained targets
-also start delivery because they cannot establish that firmware is unused.
+While its receiver is idle, the agent adds `Flightctl-Check-Firmware-Policy: true`
+to the existing authenticated rendered-device request. The server derives
+`Flightctl-Firmware-Policy-Required: true` from the same rendered-device load,
+including timed-out long polls that would otherwise return 204 without reading
+the device. The rendered target and version are unchanged. The agent starts
+policy delivery and stops asking for the signal. Re-checking on each idle
+rendered request lets a reconnecting agent discover newly stored intent. The
+header only starts the receiver. The render hold and the separate authorization
+checks still apply.
+
+The sequential engine also checks retained current, desired, and rollback
+specifications at startup and observes published targets before download and
+update scheduling. Firmware intent or a retained attempt starts delivery.
+Unreadable retained targets also start delivery because they cannot establish
+that firmware is unused.
 Once started, delivery continues even if a target is removed, invalid, or blocked.
 Retained policy, including unreadable policy history, resumes delivery after restart.
 Stopping delivery on previously active devices requires a future attempt-finalization

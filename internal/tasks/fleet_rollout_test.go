@@ -361,12 +361,16 @@ func TestFleetRolloutsLogic_DelayDeviceRenderPropagationThroughContext(t *testin
 
 			// Mock ReplaceDeviceSpec to capture the context value
 			var capturedDelayDeviceRender bool
+			var capturedRenderHold string
+			var deletedRenderHold bool
 			mockDeviceSvc.EXPECT().ReplaceDeviceSpec(gomock.Any(), gomock.Any(), "test-device", gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 				func(ctx context.Context, orgId uuid.UUID, name string, expectedOwner *string, spec domain.DeviceSpec, setAnnotations map[string]string, deleteAnnotations []string, _ ...deviceservice.SpecUpdateOptions) (*domain.Device, domain.Status) {
 					// Extract the delayDeviceRender value from context
 					if delayValue, ok := ctx.Value(consts.DelayDeviceRenderCtxKey).(bool); ok {
 						capturedDelayDeviceRender = delayValue
 					}
+					capturedRenderHold = setAnnotations[domain.DeviceAnnotationFleetRolloutRenderHold]
+					deletedRenderHold = lo.Contains(deleteAnnotations, domain.DeviceAnnotationFleetRolloutRenderHold)
 					return device, domain.Status{Code: http.StatusOK}
 				})
 
@@ -376,6 +380,11 @@ func TestFleetRolloutsLogic_DelayDeviceRenderPropagationThroughContext(t *testin
 			// Assert
 			require.NoError(t, err)
 			assert.Equal(t, tt.expectedContextValue, capturedDelayDeviceRender, tt.description)
+			if tt.delayDeviceRender {
+				assert.Equal(t, "1.0.0", capturedRenderHold, "the staged template version should remain held until rollout selection")
+			} else {
+				assert.True(t, deletedRenderHold, "updates without a disruption budget should clear any previous render hold")
+			}
 		})
 	}
 }
@@ -437,6 +446,7 @@ func TestFleetRolloutsLogic_updateDeviceToFleetTemplate_TemplateRenderingFailure
 			gomock.Nil(),
 		).DoAndReturn(func(_ context.Context, _ uuid.UUID, _ string, annotations map[string]string, _ []string) domain.Status {
 			assert.Contains(t, annotations[domain.DeviceAnnotationLastRolloutError], "cannot apply parameters")
+			assert.Equal(t, "v1", annotations[domain.DeviceAnnotationLastRolloutErrorTemplateVersion])
 			return domain.Status{Code: http.StatusOK}
 		})
 
