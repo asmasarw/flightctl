@@ -26,7 +26,7 @@ The following table lists the fields supported for filtering for each resource k
 |---------------------------------|-----------------------------------------------------|
 | **Catalog Item**                | `metadata.name`<br/>`metadata.catalog`<br/>`spec.category`<br/>`spec.type`<br/>`fleet` (only `in`) |
 | **Certificate Signing Request** | `enrollmentCredential`<br/>`status.certificate`     |
-| **Device**                      | `status.summary.status`<br/>`status.applicationsSummary.status`<br/>`status.updated.status`<br/>`status.systemInfo.osMode`<br/>`status.capabilities.osMode` (deprecated)<br/>`lastSeen`<br/>`status.lifecycle.status`<br/>`enrollmentCertificateName`<br/>`status.enrollmentCredential.revoked`<br/>`status.enrollmentCredential.override` |
+| **Device**                      | `status.summary.status`<br/>`status.applicationsSummary.status`<br/>`status.updated.status`<br/>`status.updateStage` (query only)<br/>`status.systemInfo.osMode`<br/>`status.capabilities.osMode` (deprecated)<br/>`lastSeen`<br/>`status.lifecycle.status`<br/>`enrollmentCertificateName`<br/>`status.enrollmentCredential.revoked`<br/>`status.enrollmentCredential.override` |
 | **Enrollment Request**          | `status.approval.approved`<br/>`status.certificate`<br/>`status.enrollmentCertificateName` |
 | **Enrollment Approval Policy**  | `spec.certificateName`                              |
 | **Fleet**                       | `spec.template.spec.os.image`                       |
@@ -54,6 +54,37 @@ For Enrollment Approval Policies, use `spec.certificateName` to select policies 
 
 ```bash
 flightctl get enrollmentapprovalpolicies --field-selector 'spec.certificateName=my-credential'
+```
+
+For updating devices, use `status.updateStage=<value>` to select an active
+stage. The allowed values are `Downloading` (preparing the update), `Staged`
+(ready to apply), `Applying`, `Rebooting`, `RollingBack`, and `Unavailable`
+(updating, but no supported stage can be confirmed). Use `in` to select any of
+several stages. The filter runs before pagination and does not add a stage
+field to device responses.
+Devices disconnected beyond the timeout are excluded from stage results, even
+if their last reported status and condition match the requested stage.
+The timeout is five minutes. A device that takes longer than that to reboot
+disappears from stage-filtered results until it reports status again; this does
+not mean its update failed. The stage filter uses the reason reported by the
+agent's `Updating` condition.
+
+`status.updateStage` is supported only for device list queries. It cannot be
+used for device counts, summaries, rollout selection, label lists, or resume
+operations. Those requests return a bad request error when given this selector.
+
+`Rebooting` selects devices whose active `Updating` condition reports
+`Reason=Rebooting` and whose agent reports
+`status.systemInfo.rebootDirectionSupported=true`. This capability confirms
+that `Rebooting` means a forward update; a rollback reboot remains
+`RollingBack`. The selector does not infer capability from the agent version,
+including for release candidates. A device without confirmed capability is
+included by `Unavailable` instead. To include every updating device, use
+`status.updated.status=Updating`.
+
+```bash
+flightctl get devices --field-selector 'status.updateStage=Staged'
+flightctl get devices --field-selector 'status.updateStage in (Staged,Unavailable)'
 ```
 
 For catalog items, use `fleet in (fleet-a,fleet-b)` on `GET /api/v1/catalogitems` to list items referenced by either fleet. The filter includes OS images, application images, and application volume images. You can specify up to 100 fleet names, each at most 253 characters long.
@@ -136,10 +167,12 @@ For example:
 ```bash
 flightctl get devices --field-selector='text'
 
-Error: listing devices: 400, message: unknown or unsupported selector: unable to resolve selector name "text". Supported selectors are: [metadata.alias metadata.creationTimestamp metadata.name metadata.nameOrAlias metadata.owner status.applicationsSummary.status lastSeen status.capabilities.osMode status.lifecycle.status status.summary.status status.updated.status]
+Error: listing devices: 400, message: unknown or unsupported selector: unable to resolve selector name "text". Supported selectors are: [... status.updateStage ...]
 ```
 
-In this example, the field `text` is not a valid field for filtering. The error message provides a list of supported fields that can be used with `--field-selector` for the `device` resource.
+In this example, the field `text` is not valid. The supported-selector list is
+shortened here; the actual error lists all supported fields, including
+`status.updateStage` for device list queries.
 
 You can then use one of the supported fields, as shown below:
 

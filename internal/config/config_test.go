@@ -925,6 +925,32 @@ func TestValidatePeriodicLabelMappingScanTaskConfig(t *testing.T) {
 	}
 }
 
+func TestValidatePeriodicDeviceEndpointBackfill(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		settings  string
+		wantError string
+	}{
+		{name: "When settings are omitted it should accept defaults", settings: `{}`},
+		{name: "When valid overrides are set it should accept them", settings: `{"schedule":{"interval":"30s"},"pageSize":1000,"timeBudget":"15s"}`},
+		{name: "When page size is zero it should fail", settings: `{"pageSize":0}`, wantError: "pageSize must be between 1 and 1000"},
+		{name: "When page size exceeds the device list maximum it should fail", settings: `{"pageSize":1001}`, wantError: "pageSize must be between 1 and 1000"},
+		{name: "When the budget leaves no time for work it should fail", settings: `{"timeBudget":"3s"}`, wantError: "timeBudget must be greater than 3s"},
+		{name: "When the schedule is negative it should fail", settings: `{"schedule":{"interval":"-1s"}}`, wantError: "schedule.interval must not be negative"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfg Config
+			require.NoError(t, json.Unmarshal([]byte(`{"periodic":{"tasks":{"deviceEndpointBackfill":`+tc.settings+`}}}`), &cfg))
+			err := Validate(&cfg)
+			if tc.wantError == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "periodic.tasks.deviceEndpointBackfill."+tc.wantError)
+			}
+		})
+	}
+}
+
 func TestValidateFirmwareAcquisition(t *testing.T) {
 	digest := "sha256:" + strings.Repeat("a", 64)
 	org := uuid.NewString()
@@ -980,6 +1006,68 @@ func TestValidatePeriodicPackageModeTemplateMigrationConfig(t *testing.T) {
 					PageSize:   tc.pageSize,
 					BatchSize:  tc.batchSize,
 					TimeBudget: tc.timeBudget,
+				},
+			}}}
+
+			err := Validate(cfg)
+			if tc.wantErrorText == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErrorText)
+		})
+	}
+}
+
+func TestValidatePeriodicPackageModeTemplateMigrationReverseConfig(t *testing.T) {
+	tests := []struct {
+		name          string
+		enabled       *bool
+		reverse       periodicPackageModeTemplateMigrationReverseConfig
+		wantErrorText string
+	}{
+		{name: "When reverse is omitted it should pass"},
+		{name: "When the task is explicitly enabled it should pass", enabled: lo.ToPtr(true)},
+		{name: "When the task is disabled it should pass", enabled: lo.ToPtr(false)},
+		{
+			name:    "When reverse is off its other settings are not checked",
+			reverse: periodicPackageModeTemplateMigrationReverseConfig{Target: "sideways"},
+		},
+		{
+			name:    "When reverse names a known target and an operation it should pass",
+			reverse: periodicPackageModeTemplateMigrationReverseConfig{Enabled: true, Target: "literal", OperationID: "op-1"},
+		},
+		{
+			name:    "When reverse names the predicate target it should pass",
+			reverse: periodicPackageModeTemplateMigrationReverseConfig{Enabled: true, Target: "predicate", OperationID: "op-1"},
+		},
+		{
+			name:          "When reverse names no target it should fail",
+			reverse:       periodicPackageModeTemplateMigrationReverseConfig{Enabled: true, OperationID: "op-1"},
+			wantErrorText: "periodic.tasks.packageModeTemplateMigration.reverse.target must be one of",
+		},
+		{
+			name:          "When reverse names an unknown target it should fail",
+			reverse:       periodicPackageModeTemplateMigrationReverseConfig{Enabled: true, Target: "sideways", OperationID: "op-1"},
+			wantErrorText: "periodic.tasks.packageModeTemplateMigration.reverse.target must be one of",
+		},
+		{
+			name:          "When reverse names no operation it should fail",
+			reverse:       periodicPackageModeTemplateMigrationReverseConfig{Enabled: true, Target: "literal"},
+			wantErrorText: "periodic.tasks.packageModeTemplateMigration.reverse.operationId is required",
+		},
+		{
+			name:          "When the reverse operation is blank it should fail",
+			reverse:       periodicPackageModeTemplateMigrationReverseConfig{Enabled: true, Target: "literal", OperationID: "   "},
+			wantErrorText: "periodic.tasks.packageModeTemplateMigration.reverse.operationId is required",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{Periodic: &periodicConfig{Tasks: periodicTasksConfig{
+				PackageModeTemplateMigration: periodicPackageModeTemplateMigrationTaskConfig{
+					Enabled: tc.enabled,
+					Reverse: tc.reverse,
 				},
 			}}}
 

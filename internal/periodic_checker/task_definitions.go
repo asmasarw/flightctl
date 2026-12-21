@@ -13,6 +13,7 @@ import (
 	"github.com/flightctl/flightctl/internal/flterrors"
 	periodicmetrics "github.com/flightctl/flightctl/internal/instrumentation/metrics/periodic"
 	"github.com/flightctl/flightctl/internal/instrumentation/metrics/worker"
+	"github.com/flightctl/flightctl/internal/instrumentation/tracing"
 	"github.com/flightctl/flightctl/internal/rollout/device_selection"
 	"github.com/flightctl/flightctl/internal/rollout/disruption_budget"
 	catalogservice "github.com/flightctl/flightctl/internal/service/catalog"
@@ -29,6 +30,7 @@ import (
 	templateversionservice "github.com/flightctl/flightctl/internal/service/templateversion"
 	vulnerabilityfindingservice "github.com/flightctl/flightctl/internal/service/vulnerabilityfinding"
 	"github.com/flightctl/flightctl/internal/tasks"
+	"github.com/flightctl/flightctl/internal/tasks/packagemode"
 	"github.com/flightctl/flightctl/internal/util"
 	"github.com/flightctl/flightctl/internal/vulnerability"
 	"github.com/flightctl/flightctl/internal/worker_client"
@@ -59,6 +61,7 @@ const (
 	PeriodicTaskTypeDeltaPrepareDeadline         PeriodicTaskType = "delta-prepare-deadline"
 	PeriodicTaskTypeLabelMappingScan             PeriodicTaskType = "label-sync-mapping-scan"
 	PeriodicTaskTypePackageModeTemplateMigration PeriodicTaskType = "package-mode-fleet-template-migration"
+	PeriodicTaskTypeDeviceEndpointBackfill       PeriodicTaskType = "device-endpoint-backfill"
 )
 
 type PeriodicTaskMetadata struct {
@@ -80,6 +83,7 @@ var periodicTasks = map[PeriodicTaskType]PeriodicTaskMetadata{
 	PeriodicTaskTypeDeltaPrepareDeadline:         {Interval: tasks.DeltaPrepareDeadlinePollingInterval, SystemWide: true},
 	PeriodicTaskTypeLabelMappingScan:             {Interval: config.DefaultLabelMappingScanTaskInterval, SystemWide: false},
 	PeriodicTaskTypePackageModeTemplateMigration: {Interval: config.DefaultPackageModeTemplateMigrationInterval, SystemWide: false},
+	PeriodicTaskTypeDeviceEndpointBackfill:       {Interval: config.DefaultDeviceEndpointBackfillInterval, SystemWide: false},
 }
 
 // MergeTasksWithConfig merges configured task intervals with defaults.
@@ -133,6 +137,11 @@ func MergeTasksWithConfig(cfg *config.Config) map[PeriodicTaskType]PeriodicTaskM
 			meta := merged[PeriodicTaskTypePackageModeTemplateMigration]
 			meta.Interval = time.Duration(periodicTasks.PackageModeTemplateMigration.Schedule.Interval)
 			merged[PeriodicTaskTypePackageModeTemplateMigration] = meta
+		}
+		if periodicTasks.DeviceEndpointBackfill.Schedule.Interval > 0 {
+			meta := merged[PeriodicTaskTypeDeviceEndpointBackfill]
+			meta.Interval = time.Duration(periodicTasks.DeviceEndpointBackfill.Schedule.Interval)
+			merged[PeriodicTaskTypeDeviceEndpointBackfill] = meta
 		}
 	}
 
@@ -234,16 +243,31 @@ func (e *LabelMappingScanExecutor) Execute(ctx context.Context, _ logrus.FieldLo
 	task.Poll(taskCtx, orgID)
 }
 
+type DeviceEndpointBackfillExecutor struct {
+	backfill *tasks.DeviceEndpointBackfill
+}
+
+func (e *DeviceEndpointBackfillExecutor) Execute(ctx context.Context, log logrus.FieldLogger, orgID uuid.UUID) {
+	taskCtx := createTaskContext(ctx, PeriodicTaskTypeDeviceEndpointBackfill)
+	taskCtx, span := tracing.StartSpan(taskCtx, "flightctl/periodic", string(PeriodicTaskTypeDeviceEndpointBackfill))
+	defer span.End()
+	if err := e.backfill.RunBatch(taskCtx, orgID); err != nil {
+		log.WithError(err).WithField("org_id", orgID).Warn("Device endpoint backfill batch could not finish")
+	}
+}
+
 type PackageModeTemplateMigrationExecutor struct {
 	log        logrus.FieldLogger
 	fleetSvc   fleetservice.Service
+	deviceSvc  deviceservice.Service
 	checkpoint checkpointservice.Service
 	config     *config.Config
 }
 
 func (e *PackageModeTemplateMigrationExecutor) Execute(ctx context.Context, _ logrus.FieldLogger, orgID uuid.UUID) {
 	taskCtx := createTaskContext(ctx, PeriodicTaskTypePackageModeTemplateMigration)
-	task, err := tasks.NewPackageModeFleetTemplateMigrationTask(e.fleetSvc, e.checkpoint, packageModeTemplateMigrationConfigFromConfig(e.config), e.log)
+	task, err := packagemode.NewPackageModeFleetTemplateMigrationTask(e.fleetSvc, e.checkpoint, packageModeTemplateMigrationConfigFromConfig(e.config), e.log,
+		packagemode.WithPackageModeMemberProbe(e.deviceSvc))
 	if err != nil {
 		e.log.WithError(err).Error("Failed to create package-mode fleet template migration task")
 		return
@@ -251,8 +275,8 @@ func (e *PackageModeTemplateMigrationExecutor) Execute(ctx context.Context, _ lo
 	task.Poll(taskCtx, orgID)
 }
 
-func packageModeTemplateMigrationConfigFromConfig(cfg *config.Config) tasks.PackageModeTemplateMigrationConfig {
-	result := tasks.PackageModeTemplateMigrationConfig{
+func packageModeTemplateMigrationConfigFromConfig(cfg *config.Config) packagemode.PackageModeTemplateMigrationConfig {
+	result := packagemode.PackageModeTemplateMigrationConfig{
 		PageSize:   config.DefaultPackageModeTemplateMigrationPageSize,
 		BatchSize:  config.DefaultPackageModeTemplateMigrationBatchSize,
 		TimeBudget: config.DefaultPackageModeTemplateMigrationTimeBudget,
@@ -269,6 +293,12 @@ func packageModeTemplateMigrationConfigFromConfig(cfg *config.Config) tasks.Pack
 			result.TimeBudget = time.Duration(*settings.TimeBudget)
 		}
 		result.DryRun = settings.DryRun
+		result.Disabled = settings.Enabled != nil && !*settings.Enabled
+		if settings.Reverse.Enabled {
+			result.Reverse = true
+			result.ReverseTarget = packagemode.OsGuardTarget(settings.Reverse.Target)
+			result.OperationID = settings.Reverse.OperationID
+		}
 	}
 	return result
 }
@@ -463,6 +493,7 @@ func InitializeTaskExecutors(
 	},
 	prepareSvc deltaprepare.Service,
 	tvSvc templateversionservice.Service,
+	endpointBackfill *tasks.DeviceEndpointBackfill,
 ) map[PeriodicTaskType]PeriodicTaskExecutor {
 	executors := map[PeriodicTaskType]PeriodicTaskExecutor{
 		PeriodicTaskTypeRepositoryTester: &RepositoryTesterExecutor{
@@ -488,9 +519,11 @@ func InitializeTaskExecutors(
 			checkpoint: checkpointSvc,
 			config:     cfg,
 		},
+		PeriodicTaskTypeDeviceEndpointBackfill: &DeviceEndpointBackfillExecutor{backfill: endpointBackfill},
 		PeriodicTaskTypePackageModeTemplateMigration: &PackageModeTemplateMigrationExecutor{
 			log:        log.WithField("pkg", "package-mode-fleet-template-migration"),
 			fleetSvc:   fleetSvc,
+			deviceSvc:  deviceSvc,
 			checkpoint: checkpointSvc,
 			config:     cfg,
 		},

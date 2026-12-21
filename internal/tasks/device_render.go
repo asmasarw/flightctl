@@ -96,6 +96,7 @@ type DeviceRenderLogic struct {
 	helmRenderer            helmImageRenderer
 	deltaLookup             generationLookup
 	registrySnapshotFactory registryconfig.SnapshotFactory
+	deviceEndpoints         deviceEndpointRecorder
 }
 
 type helmImageRenderer interface {
@@ -234,6 +235,9 @@ func (t *DeviceRenderLogic) WithVmConverter(fn VmConverterFn) *DeviceRenderLogic
 // DeviceRenderLogic itself contains only startup-owned dependencies and can
 // safely be shared by concurrent event handlers.
 type deviceRenderState struct {
+	endpointAttempt             uuid.UUID
+	endpointDiscoveryIncomplete bool
+	registryEndpointsToKeep     *[]string
 	*DeviceRenderLogic
 	log             logrus.FieldLogger
 	orgId           uuid.UUID
@@ -307,6 +311,8 @@ func (t *deviceRenderState) renderDevice(ctx context.Context) error {
 
 	_, resourceKey := t.getDepChangeDetails()
 	capabilityRecheck := resourceKey == domain.AgentCapabilitiesResourceKey
+	compareRenderedPayload := t.event.Reason == domain.EventReasonDependencyChangeDetected &&
+		(resourceKey == domain.OCIRepositoryChangeResourceKey || resourceKey == deviceEndpointBackfillResourceKey)
 	if capabilityRecheck && domain.DeviceHasStagedFleetTemplate(device) {
 		return nil
 	}
@@ -426,6 +432,9 @@ func (t *deviceRenderState) renderDevice(ctx context.Context) error {
 		spec = &specCopy
 	}
 
+	if err := t.seedRegistryEndpoints(ctx, spec); err != nil {
+		return err
+	}
 	rendered, renderErr := t.renderSpec(ctx, spec)
 	if errors.Is(renderErr, errIgnitionConversion) {
 		return t.setErrorStatus(ctx, renderErr)
@@ -463,8 +472,10 @@ func (t *deviceRenderState) renderDevice(ctx context.Context) error {
 		}
 		osHints.AppDeltaSizes = rendered.appDeltaSizes
 	}
-	status = t.deviceSvc.UpdateRenderedDevice(ctx, t.orgId, t.event.InvolvedObject.Name, string(rendered.Config), string(rendered.Applications), string(rendered.ConfigResources), specHash, rendered.OsImage, syncRefs, bypassHashCheck && !capabilityRecheck, osHints, deviceservice.RenderedDeviceOptions{
-		ExpectedGeneration: lo.ToPtr(lo.FromPtr(device.Metadata.Generation)), CapabilityRecheck: capabilityRecheck,
+	status = t.deviceSvc.UpdateRenderedDevice(ctx, t.orgId, t.event.InvolvedObject.Name, string(rendered.Config), string(rendered.Applications), string(rendered.ConfigResources), specHash, rendered.OsImage, syncRefs, bypassHashCheck && !capabilityRecheck && !compareRenderedPayload, osHints, deviceservice.RenderedDeviceOptions{
+		ExpectedGeneration:     lo.ToPtr(lo.FromPtr(device.Metadata.Generation)),
+		CapabilityRecheck:      capabilityRecheck,
+		CompareRenderedPayload: compareRenderedPayload,
 	})
 	if deviceservice.IsFirmwareHold(status) || deviceservice.IsCapabilityBlocked(status) {
 		t.log.Infof("Rendered output of device %s/%s is held: %s", t.orgId, t.event.InvolvedObject.Name, status.Message)
@@ -476,7 +487,7 @@ func (t *deviceRenderState) renderDevice(ctx context.Context) error {
 		}
 		return t.setErrorStatus(ctx, err)
 	}
-	return nil
+	return t.pruneRegistryEndpoints(ctx)
 }
 
 // canRenderPendingFleetDevice keeps every render trigger behind the same rollout

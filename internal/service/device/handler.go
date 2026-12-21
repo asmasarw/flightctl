@@ -32,6 +32,7 @@ import (
 	"github.com/flightctl/flightctl/internal/util"
 	"github.com/flightctl/flightctl/internal/util/validation"
 	"github.com/flightctl/flightctl/pkg/jsonpatch"
+	"github.com/flightctl/flightctl/pkg/k8s/selector/selection"
 	"github.com/google/uuid"
 	"github.com/samber/lo"
 	"github.com/sirupsen/logrus"
@@ -250,14 +251,52 @@ func convertDeviceListParams(params domain.ListDevicesParams, annotationSelector
 	}, domain.StatusOK()
 }
 
-func (h *DeviceServiceHandler) ListDevices(ctx context.Context, orgId uuid.UUID, params domain.ListDevicesParams, annotationSelector *selector.AnnotationSelector) (*domain.DeviceList, domain.Status) {
+func convertDeviceStageListParams(params domain.ListDevicesParams, annotationSelector *selector.AnnotationSelector) (*devicestore.DeviceListParams, domain.Status) {
 	storeParams, status := convertDeviceListParams(params, annotationSelector)
+	if status.Code != http.StatusOK {
+		return nil, status
+	}
+	remaining, stages, _ := storeParams.FieldSelector.Partition("status.updateStage")
+	if len(stages) == 0 {
+		return storeParams, status
+	}
+	if len(stages) != 1 {
+		return nil, domain.StatusBadRequest("status.updateStage requires one equality value")
+	}
+	requirement := stages[0]
+	values := requirement.Values()
+	operator := requirement.Operator()
+	if ((operator != selection.Equals && operator != selection.DoubleEquals) || len(values) != 1) &&
+		(operator != selection.In || len(values) == 0) {
+		return nil, domain.StatusBadRequest("status.updateStage requires equality or a nonempty in set")
+	}
+	selected := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		stage := value.String()
+		if _, ok := domain.ParseUpdateStage(stage); !ok {
+			return nil, domain.StatusBadRequest("unsupported status.updateStage value")
+		}
+		if _, exists := selected[stage]; exists {
+			return nil, domain.StatusBadRequest("duplicate status.updateStage value")
+		}
+		selected[stage] = struct{}{}
+		storeParams.UpdateStages = append(storeParams.UpdateStages, stage)
+	}
+	storeParams.FieldSelector = remaining
+	return storeParams, status
+}
+
+func (h *DeviceServiceHandler) ListDevices(ctx context.Context, orgId uuid.UUID, params domain.ListDevicesParams, annotationSelector *selector.AnnotationSelector) (*domain.DeviceList, domain.Status) {
+	storeParams, status := convertDeviceStageListParams(params, annotationSelector)
 	if status.Code != http.StatusOK {
 		return nil, status
 	}
 
 	// Check if SummaryOnly is true
 	if params.SummaryOnly != nil && *params.SummaryOnly {
+		if len(storeParams.UpdateStages) > 0 {
+			return nil, domain.StatusBadRequest("status.updateStage is not supported with summaryOnly")
+		}
 		// Check for unsupported parameters
 		if params.Limit != nil || params.Continue != nil {
 			return nil, domain.StatusBadRequest("parameters such as 'limit', and 'continue' are not supported when 'summaryOnly' is true")
@@ -1042,6 +1081,7 @@ func (h *DeviceServiceHandler) getRenderedDevice(ctx context.Context, orgId uuid
 		err                     error
 		isAgent                 bool
 		consoleNotification     bool
+		logsNotification        bool
 		processedAwaitReconnect bool
 	)
 
@@ -1080,6 +1120,8 @@ func (h *DeviceServiceHandler) getRenderedDevice(ctx context.Context, orgId uuid
 			kvRenderedVersion = n.RenderedVersion
 		case rendered.NotificationTypeConsole:
 			consoleNotification = isAgent
+		case rendered.NotificationTypeDeviceLogs:
+			logsNotification = isAgent
 		}
 	}
 	// When processedAwaitReconnect we skip WaitForNotification and return the current device (200)
@@ -1121,6 +1163,11 @@ func (h *DeviceServiceHandler) getRenderedDevice(ctx context.Context, orgId uuid
 			// render.
 			return consoleResponse, policyRequired, domain.StatusOK()
 		}
+		if logsNotification {
+			logsResponse := renderedLogSessionOnlyResponse(result)
+			h.clearDeviceLogsNotification(ctx, orgId, name)
+			return logsResponse, policyRequired, domain.StatusOK()
+		}
 		return nil, policyRequired, domain.StatusNoContent()
 	}
 	newVersion := result.Version()
@@ -1133,6 +1180,10 @@ func (h *DeviceServiceHandler) getRenderedDevice(ctx context.Context, orgId uuid
 			h.log.Errorf("GetRenderedDevice %s/%s: failed to set rendered version in kvstore: %v", orgId, name, err)
 		}
 	}
+	// Use the published resources so per-request filtering keeps the same spec identity.
+	if err := setDeliveredSpecHash(result); err != nil {
+		return nil, policyRequired, domain.StatusInternalServerError("failed to hash rendered configuration resources")
+	}
 	h.filterRenderedHTTPResources(ctx, orgId, name, result, consoleNotification)
 	if consoleNotification {
 		// The current rendered spec is safe to return here because no render is
@@ -1142,6 +1193,14 @@ func (h *DeviceServiceHandler) getRenderedDevice(ctx context.Context, orgId uuid
 		consoleResponse := renderedConsoleNotificationResponse(result)
 		h.clearConsoleNotification(ctx, orgId, name)
 		return consoleResponse, policyRequired, domain.StatusOK()
+	}
+	if logsNotification {
+		// The marker routes the response to the agent's log session watcher
+		// instead of its spec watcher, so waking the long poll for a log
+		// session never looks like a new rendered version to reconcile.
+		logsResponse := renderedLogsNotificationResponse(result)
+		h.clearDeviceLogsNotification(ctx, orgId, name)
+		return logsResponse, policyRequired, domain.StatusOK()
 	}
 	return result, policyRequired, domain.StatusOK()
 }
@@ -1217,6 +1276,44 @@ func renderedConsoleOnlyResponse(device *domain.Device) *domain.Device {
 			Annotations: &annotations,
 		},
 		Spec: &domain.DeviceSpec{Consoles: consoles, UpdatePolicy: updatePolicy},
+	}
+}
+
+func renderedLogsNotificationResponse(device *domain.Device) *domain.Device {
+	response := *device
+	annotations := util.EnsureMap(maps.Clone(lo.FromPtr(device.Metadata.Annotations)))
+	annotations[domain.DeviceAnnotationRenderedLogsOnly] = "true"
+	response.Metadata.Annotations = &annotations
+	return &response
+}
+
+func (h *DeviceServiceHandler) clearDeviceLogsNotification(ctx context.Context, orgId uuid.UUID, name string) {
+	if err := rendered.Bus.Instance().ClearDeviceLogsNotification(ctx, orgId, name); err != nil {
+		h.log.Warnf("GetRenderedDevice %s/%s: failed to clear device log notification: %v", orgId, name, err)
+	}
+}
+
+// renderedLogSessionOnlyResponse lets the agent answer log sessions while a
+// fleet render is held without exposing any field of the staged fleet spec.
+func renderedLogSessionOnlyResponse(device *domain.Device) *domain.Device {
+	annotations := map[string]string{domain.DeviceAnnotationRenderedLogsOnly: "true"}
+	var sessions *[]domain.DeviceLogSession
+	if device != nil && device.Spec != nil && device.Spec.LogSessions != nil {
+		copied := append([]domain.DeviceLogSession(nil), (*device.Spec.LogSessions)...)
+		sessions = &copied
+	}
+	var name *string
+	if device != nil {
+		name = device.Metadata.Name
+	}
+	return &domain.Device{
+		ApiVersion: domain.DeviceAPIVersion,
+		Kind:       domain.DeviceKind,
+		Metadata: domain.ObjectMeta{
+			Name:        name,
+			Annotations: &annotations,
+		},
+		Spec: &domain.DeviceSpec{LogSessions: sessions},
 	}
 }
 
@@ -1484,8 +1581,14 @@ func applyDeviceDecommission(device *domain.Device, decom domain.DeviceDecommiss
 	}
 }
 
-func (h *DeviceServiceHandler) UpdateDeviceAnnotations(ctx context.Context, orgId uuid.UUID, name string, annotations map[string]string, deleteKeys []string) domain.Status {
-	err := h.deviceStore.UpdateAnnotations(ctx, orgId, name, annotations, deleteKeys)
+func (h *DeviceServiceHandler) UpdateDeviceAnnotations(ctx context.Context, orgId uuid.UUID, name string, annotations map[string]string, deleteKeys []string, options ...AnnotationUpdateOptions) domain.Status {
+	var opts []devicestore.UpdateAnnotationsOption
+	for _, option := range options {
+		if option.Merge != nil {
+			opts = append(opts, devicestore.WithAnnotationMerge(option.Merge))
+		}
+	}
+	err := h.deviceStore.UpdateAnnotations(ctx, orgId, name, annotations, deleteKeys, opts...)
 	return common.StoreErrorToApiStatus(err, false, domain.DeviceKind, &name)
 }
 
@@ -1496,6 +1599,7 @@ func (h *DeviceServiceHandler) UpdateRenderedDevice(ctx context.Context, orgId u
 		Reason: "Valid",
 	}
 	capabilityRecheck := slices.ContainsFunc(options, func(option RenderedDeviceOptions) bool { return option.CapabilityRecheck })
+	comparePayload := slices.ContainsFunc(options, func(option RenderedDeviceOptions) bool { return option.CompareRenderedPayload })
 	definitions := domain.AgentCapabilities()
 	var renderedVersion string
 	var wrote, held bool
@@ -1506,7 +1610,8 @@ func (h *DeviceServiceHandler) UpdateRenderedDevice(ctx context.Context, orgId u
 			return err
 		}
 		device := m.Device
-		if capabilityRecheck && domain.DeviceHasStagedFleetTemplate(device) {
+		if (capabilityRecheck && domain.DeviceHasStagedFleetTemplate(device)) ||
+			(comparePayload && domain.DeviceHasPendingFleetRenderHold(device)) {
 			return store.ErrMutateSkipWrite
 		}
 		for _, option := range options {
@@ -1548,16 +1653,9 @@ func (h *DeviceServiceHandler) UpdateRenderedDevice(ctx context.Context, orgId u
 			wrote = common.UpdateServiceSideStatus(ctx, orgId, device, h.fleetStore, h.log) || changed
 		} else {
 			recovering := device.IsAgentCapabilityBlocked()
-			// A capability event may be the first render trigger for a newly
-			// enrolled device. Once a render exists, capability events only
-			// re-evaluate gates or recover a previously blocked device; normal
-			// spec events remain responsible for publishing changed content.
-			publish := shouldPublishRenderedDevice(device, recovering, forceUpdate, capabilityRecheck)
-			if !publish && !capabilityRecheck {
-				publish, err = renderedContentChanged(input, specHash, configFingerprints, capabilityRecheck)
-				if err != nil {
-					return err
-				}
+			publish, err := shouldPublishRenderedDevice(input, specHash, configFingerprints, recovering || forceUpdate, capabilityRecheck, comparePayload)
+			if err != nil {
+				return err
 			}
 			if publish {
 				renderedVersion, err = applyRenderedUpdate(m, candidate, specHash, configFingerprints)
@@ -1598,13 +1696,6 @@ func (h *DeviceServiceHandler) UpdateRenderedDevice(ctx context.Context, orgId u
 		return firmwareHoldStatus(name)
 	}
 	return domain.StatusOK()
-}
-
-func shouldPublishRenderedDevice(device *domain.Device, recovering, forceUpdate, capabilityRecheck bool) bool {
-	if recovering || forceUpdate {
-		return true
-	}
-	return capabilityRecheck && device.Version() == ""
 }
 
 func (h *DeviceServiceHandler) SetDeviceServiceConditions(ctx context.Context, orgId uuid.UUID, name string, conditions []domain.Condition) domain.Status {
@@ -1849,7 +1940,6 @@ func (h *DeviceServiceHandler) ResumeDevices(ctx context.Context, orgId uuid.UUI
 	if status.Code != http.StatusOK {
 		return domain.DeviceResumeResponse{}, status
 	}
-
 	// Remove conflictPaused annotation from all matching devices in a single SQL query
 	resumedCount, deviceIDs, err := h.deviceStore.RemoveConflictPausedAnnotation(ctx, orgId, lo.FromPtr(listParams))
 	if err != nil {
@@ -1889,7 +1979,6 @@ func (h *DeviceServiceHandler) ListLabels(ctx context.Context, orgId uuid.UUID, 
 	if status != domain.StatusOK() {
 		return nil, status
 	}
-
 	var result domain.LabelList
 	switch kind {
 	case domain.DeviceKind:

@@ -8,7 +8,6 @@ import (
 	"text/tabwriter"
 	"time"
 
-	semver "github.com/coreos/go-semver/semver"
 	"github.com/dustin/go-humanize"
 	apiv1alpha1 "github.com/flightctl/flightctl/api/core/v1alpha1"
 	api "github.com/flightctl/flightctl/api/core/v1beta1"
@@ -16,6 +15,7 @@ import (
 	apiclient "github.com/flightctl/flightctl/internal/api/client"
 	apiclientv1alpha1 "github.com/flightctl/flightctl/internal/api/client/v1alpha1"
 	imagebuilderclient "github.com/flightctl/flightctl/internal/api/imagebuilder/client"
+	"github.com/flightctl/flightctl/internal/domain"
 	"github.com/flightctl/flightctl/internal/util"
 )
 
@@ -317,28 +317,7 @@ func (f *TableFormatter) printDevicesTable(w *tabwriter.Writer, wide bool, devic
 }
 
 func deviceUpdateStage(status *api.DeviceStatus) string {
-	for _, condition := range status.Conditions {
-		if condition.Type != api.ConditionTypeDeviceUpdating || condition.Status != api.ConditionStatusTrue {
-			continue
-		}
-		switch condition.Reason {
-		case "Preparing":
-			return "Downloading"
-		case "ReadyToUpdate":
-			return "Staged"
-		case "ApplyingUpdate":
-			return "Applying"
-		case "RollingBack":
-			return "Rolling back"
-		case "Rebooting":
-			version, err := semver.NewVersion(strings.TrimPrefix(status.SystemInfo.AgentVersion, "v"))
-			if err == nil && version.PreRelease == "" && (version.Major > 1 || version.Major == 1 && version.Minor >= 5) {
-				return "Rebooting"
-			}
-		}
-		break
-	}
-	return "Stage unavailable"
+	return domain.DeviceStage(status).Label()
 }
 
 func (f *TableFormatter) printEnrollmentRequestsTable(w *tabwriter.Writer, ers ...api.EnrollmentRequest) error {

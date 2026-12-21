@@ -85,6 +85,7 @@ const (
 
 type DeviceRemoteSession = v1beta1.DeviceRemoteSession
 type DeviceConsole = v1beta1.DeviceConsole
+type DeviceLogSession = v1beta1.DeviceLogSession
 type DeviceDecommission = v1beta1.DeviceDecommission
 type DeviceResumeRequest = v1beta1.DeviceResumeRequest
 type DeviceResumeResponse = v1beta1.DeviceResumeResponse
@@ -113,6 +114,9 @@ const (
 	OsModeImage   = v1beta1.OsModeImage
 	OsModePackage = v1beta1.OsModePackage
 )
+
+// DeviceLabelOsMode is the label key carrying a device's OS management mode.
+const DeviceLabelOsMode = v1beta1.DeviceLabelOsMode
 
 // ========== Device Lifecycle Status Constants ==========
 
